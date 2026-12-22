@@ -1054,14 +1054,17 @@ impl World {
                     }
                     let ni = self.idx(nx as usize, ny as usize);
                     self.temp[ni] = self.temp[ni].min(-80.0);
-                    match self.cells[ni].elem {
+                    let ne = self.cells[ni].elem;
+                    match ne {
                         Element::Water => {
                             self.set_cell(nx, ny, Element::Ice);
                             self.temp[ni] = -25.0;
                         }
-                        Element::SaltWater if self.rand_range(100) < 40 => {
-                            self.set_cell(nx, ny, Element::Ice);
-                            self.temp[ni] = -28.0;
+                        Element::SaltWater => {
+                            if self.rand_range(100) < 40 {
+                                self.set_cell(nx, ny, Element::Ice);
+                                self.temp[ni] = -28.0;
+                            }
                         }
                         Element::Lava => {
                             self.set_cell(nx, ny, Element::Stone);
@@ -1136,12 +1139,14 @@ impl World {
                 }
                 if let Some((fx, fy)) = self.find_neighbor(x, y, Element::Fire) {
                     self.set_cell(fx, fy, Element::Steam);
-                    self.set_cell(x, y, if self.rand_range(100) < 25 { Element::Salt } else { Element::Steam });
+                    let next_e = if self.rand_range(100) < 25 { Element::Salt } else { Element::Steam };
+                    self.set_cell(x, y, next_e);
                     return;
                 }
                 if let Some((lx, ly)) = self.find_neighbor(x, y, Element::Lava) {
                     self.set_cell(lx, ly, Element::Stone);
-                    self.set_cell(x, y, if self.rand_range(100) < 25 { Element::Salt } else { Element::Steam });
+                    let next_e = if self.rand_range(100) < 25 { Element::Salt } else { Element::Steam };
+                    self.set_cell(x, y, next_e);
                     return;
                 }
             }
