@@ -178,7 +178,7 @@ pub const ELEMENTS: [ElementMeta; Element::COUNT] = [
         blast_resistance: 0.15,
         acid_resistance: 20,
         default_temp: 18.0,
-        description: "Тушит огонь, проводит ток, ржавит металл",
+        description: "Кипит в пар от жара (даже через металл!), тушит огонь, проводит ток",
         palette_visible: true,
     },
     ElementMeta {

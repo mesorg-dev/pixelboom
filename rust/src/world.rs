@@ -32,7 +32,7 @@ impl Cell {
         let life = match elem {
             Element::Fire => 22 + (variant % 26),
             Element::Smoke => 65 + (variant % 55),
-            Element::Steam => 110 + (variant % 80),
+            Element::Steam => 150 + (variant % 95),
             Element::Spark => 10 + (variant % 8),
             Element::Thermite => 0,
             Element::Coal => 0,
@@ -556,10 +556,8 @@ impl World {
         self.update_debris();
         self.update_flashes();
 
-        // Heat diffusion every 2nd frame for smooth thermal gradients + fast perf
-        if self.frame_counter & 1 == 0 {
-            self.diffuse_heat();
-        }
+        // Heat diffusion every frame for responsive thermal conduction (e.g. metal kettle!)
+        self.diffuse_heat();
 
         // Update active count periodically (every 4 frames)
         if self.frame_counter & 3 == 0 {
@@ -807,7 +805,20 @@ impl World {
                     cell.life = 230;
                 }
                 if cell.life > 0 {
-                    self.temp[i] = self.temp[i].max(780.0);
+                    self.temp[i] = self.temp[i].max(820.0);
+                    // Strongly radiate heat to neighbors and upward into cookware
+                    for (dx, dy, target_t) in [(0, -1, 560.0), (1, 0, 440.0), (-1, 0, 440.0), (0, 1, 360.0)] {
+                        let nx = x + dx;
+                        let ny = y + dy;
+                        if self.in_bounds(nx, ny) {
+                            let ni = self.idx(nx as usize, ny as usize);
+                            self.temp[ni] = self.temp[ni].max(target_t);
+                        }
+                    }
+                    if self.in_bounds(x, y - 2) && self.get(x, y - 1) == Element::Empty {
+                        let ni2 = self.idx(x as usize, (y - 2) as usize);
+                        self.temp[ni2] = self.temp[ni2].max(420.0);
+                    }
                     if self.rand_range(100) < 14 {
                         self.set_cell_if_empty(x, y - 1, Element::Fire);
                     }
@@ -818,7 +829,7 @@ impl World {
                         self.set_cell(x, y, Element::Ash);
                         return;
                     }
-                    if self.rand_range(100) < 35 {
+                    if self.rand_range(100) < 25 {
                         self.cells[i].life = cell.life - 1;
                     }
                 }
@@ -899,7 +910,7 @@ impl World {
                     return;
                 }
                 // Slowly rust if touching water
-                if self.has_neighbor(x, y, Element::Water) && self.rand_range(4500) == 0 {
+                if self.has_neighbor(x, y, Element::Water) && self.rand_range(9000) == 0 {
                     self.set_cell(x, y, Element::Rust);
                     return;
                 }
@@ -921,24 +932,52 @@ impl World {
                 return;
             }
             Element::Water => {
-                // Extinguish fire / cool lava / boil at high heat
-                if t > 105.0 && self.rand_range(100) < 30 {
-                    self.set_cell(x, y, Element::Steam);
-                    return;
+                // Boil into steam when hot! Chance scales with superheat above 100°C
+                if t >= 98.0 {
+                    let boil_chance = if t > 180.0 {
+                        65
+                    } else if t > 130.0 {
+                        35
+                    } else {
+                        14
+                    };
+                    if self.rand_range(100) < boil_chance {
+                        let steam_temp = t.clamp(112.0, 145.0);
+                        self.set_cell(x, y, Element::Steam);
+                        self.temp[i] = steam_temp;
+                        // Evaporative cooling on neighboring water keeps vigorous boiling lively
+                        if self.in_bounds(x, y - 1) && self.get(x, y - 1) == Element::Water {
+                            let ai = self.idx(x as usize, (y - 1) as usize);
+                            self.temp[ai] = (self.temp[ai] + 10.0).min(220.0);
+                        }
+                        return;
+                    }
                 }
+                // Thermal convection: warm water rises past cooler water above it!
+                if t > 38.0 && self.in_bounds(x, y - 1) && self.get(x, y - 1) == Element::Water {
+                    let ai = self.idx(x as usize, (y - 1) as usize);
+                    if t > self.temp[ai] + 8.0 && self.rand_range(100) < 48 {
+                        self.swap(x, y, x, y - 1);
+                        return;
+                    }
+                }
+                // Extinguish fire / cool lava / cool molten metal
                 if let Some((fx, fy)) = self.find_neighbor(x, y, Element::Fire) {
                     self.set_cell(fx, fy, Element::Steam);
                     self.set_cell(x, y, Element::Steam);
+                    self.temp[i] = 115.0;
                     return;
                 }
                 if let Some((lx, ly)) = self.find_neighbor(x, y, Element::Lava) {
                     self.set_cell(lx, ly, Element::Stone);
                     self.set_cell(x, y, Element::Steam);
+                    self.temp[i] = 135.0;
                     return;
                 }
                 if let Some((mx, my)) = self.find_neighbor(x, y, Element::MoltenMetal) {
                     self.set_cell(mx, my, Element::Metal);
                     self.set_cell(x, y, Element::Steam);
+                    self.temp[i] = 135.0;
                     return;
                 }
             }
@@ -996,15 +1035,20 @@ impl World {
                 }
             }
             Element::Fire => {
-                self.temp[i] = self.temp[i].max(620.0);
-                // Heat up neighbors
-                for (dx, dy) in [(0, -1), (1, 0), (-1, 0), (0, 1)] {
+                self.temp[i] = self.temp[i].max(680.0);
+                // Heat up neighbors strongly — especially upward into kettle/pot bottoms!
+                for (dx, dy, target_t) in [(0, -1, 580.0), (1, 0, 440.0), (-1, 0, 440.0), (0, 1, 360.0)] {
                     let nx = x + dx;
                     let ny = y + dy;
                     if self.in_bounds(nx, ny) {
                         let ni = self.idx(nx as usize, ny as usize);
-                        self.temp[ni] = self.temp[ni].max(360.0);
+                        self.temp[ni] = self.temp[ni].max(target_t);
                     }
+                }
+                // Flame convection heats solids/liquids up to 2px above through air
+                if self.in_bounds(x, y - 2) && self.get(x, y - 1) == Element::Empty {
+                    let ni2 = self.idx(x as usize, (y - 2) as usize);
+                    self.temp[ni2] = self.temp[ni2].max(430.0);
                 }
                 if cell.life <= 1 {
                     if self.rand_range(100) < 28 {
@@ -1021,6 +1065,9 @@ impl World {
                     self.swap(x, y, x + dx, ny);
                 } else if self.in_bounds(x, ny) && self.get(x, ny) == Element::Empty {
                     self.swap(x, y, x, ny);
+                } else if self.in_bounds(x + dx, y) && self.get(x + dx, y) == Element::Empty {
+                    // Lick sideways under lids/bottoms of kettles!
+                    self.swap(x, y, x + dx, y);
                 }
                 return;
             }
@@ -1062,23 +1109,77 @@ impl World {
                 return;
             }
             Element::Smoke | Element::Steam => {
+                let is_steam = elem == Element::Steam;
+                // Condense cool steam back into water droplets (e.g. on cool glass/lid or cold air!)
+                if is_steam && self.has_neighbor(x, y, Element::Ice) && self.rand_range(100) < 35 {
+                    self.set_cell(x, y, Element::Water);
+                    self.temp[i] = 40.0;
+                    return;
+                }
                 if cell.life <= 1 {
-                    if elem == Element::Steam && (y < 20 || t < 45.0) && self.rand_range(100) < 35 {
+                    if is_steam && (y < 18 || t < 72.0) && self.rand_range(100) < 42 {
                         self.set_cell(x, y, Element::Water);
+                        self.temp[i] = t.min(60.0);
                     } else {
                         self.set_cell(x, y, Element::Empty);
                     }
                     return;
                 }
-                if self.rand_range(100) < 48 {
+                // Gentle condensation on cold solid ceilings (distillation / kettle spout condenser!)
+                if is_steam && cell.life < 120 && t < 68.0 && self.rand_range(100) < 12 {
+                    self.set_cell(x, y, Element::Water);
+                    self.temp[i] = t.min(55.0);
+                    return;
+                }
+                // Age slower while still hot or submerged so boiling bubbles survive to the surface!
+                let submerged = self.in_bounds(x, y - 1) && self.get(x, y - 1).is_liquid();
+                let decay_chance = if is_steam && (submerged || t > 90.0) { 12 } else { 42 };
+                if self.rand_range(100) < decay_chance {
                     self.cells[i].life = cell.life - 1;
                 }
+
                 let dx = (self.rand_range(3) as i32) - 1;
                 let ny = y - 1;
-                if self.in_bounds(x + dx, ny) && self.get(x + dx, ny) == Element::Empty {
-                    self.swap(x, y, x + dx, ny);
-                } else if self.in_bounds(x + dx, y) && self.get(x + dx, y) == Element::Empty {
-                    self.swap(x, y, x + dx, y);
+                let bubble_chance = if is_steam { 65 } else { 30 };
+
+                // 1. Rise upward into Empty space (or bubble UP through liquids!)
+                for tx in [x + dx, x, x - dx] {
+                    if !self.in_bounds(tx, ny) {
+                        continue;
+                    }
+                    let above = self.get(tx, ny);
+                    if above == Element::Empty {
+                        self.swap(x, y, tx, ny);
+                        return;
+                    }
+                    if above.is_liquid() && self.rand_range(100) < bubble_chance {
+                        self.swap(x, y, tx, ny);
+                        return;
+                    }
+                }
+
+                // 2. Blocked above (e.g. under a kettle lid) — spread horizontally to escape out a spout!
+                let spread = if is_steam { 4 } else { 3 };
+                let d1 = if self.rand_range(2) == 0 { -1 } else { 1 };
+                for dir in [d1, -d1] {
+                    for dist in 1..=spread {
+                        let nx = x + dir * dist;
+                        if !self.in_bounds(nx, y) {
+                            break;
+                        }
+                        let side = self.get(nx, y);
+                        if side == Element::Empty {
+                            self.swap(x, y, nx, y);
+                            return;
+                        }
+                        if side.is_liquid() && dist == 1 && self.rand_range(100) < 30 {
+                            self.swap(x, y, nx, y);
+                            return;
+                        }
+                        if side.is_solid() {
+                            break;
+                        }
+                    }
                 }
                 return;
             }
@@ -1268,21 +1369,36 @@ impl World {
                 let i = row + x;
                 let elem = self.cells[i].elem;
                 let conduct = match elem {
-                    Element::Metal | Element::MoltenMetal => 0.20,
-                    Element::Water | Element::Lava => 0.14,
-                    Element::Empty => 0.08,
-                    _ => 0.10,
+                    Element::Metal => 0.68,
+                    Element::MoltenMetal => 0.62,
+                    Element::Water => 0.38,
+                    Element::Lava => 0.32,
+                    Element::Glass => 0.24,
+                    Element::Steam | Element::Fire => 0.22,
+                    Element::Stone | Element::Ice => 0.18,
+                    _ => 0.14,
                 };
-                let avg = (self.temp_scratch[i - 1]
-                    + self.temp_scratch[i + 1]
-                    + self.temp_scratch[i - w]
-                    + self.temp_scratch[i + w])
-                    * 0.25;
+                // Upward thermal bias in air/gases lets heat rise from flames into a kettle bottom
+                let (w_side, w_up, w_down) = match elem {
+                    Element::Empty | Element::Fire | Element::Smoke | Element::Steam => (0.23, 0.16, 0.38),
+                    _ => (0.25, 0.25, 0.25),
+                };
+                let avg = self.temp_scratch[i - 1] * w_side
+                    + self.temp_scratch[i + 1] * w_side
+                    + self.temp_scratch[i - w] * w_up
+                    + self.temp_scratch[i + w] * w_down;
                 let cur = self.temp_scratch[i];
                 let mut next = cur + (avg - cur) * conduct;
-                // Gentle relaxation toward ambient temperature
-                if elem != Element::Lava && elem != Element::MoltenMetal {
-                    next += (AMBIENT_TEMP - next) * 0.015;
+                // Realistic low ambient cooling inside solids/liquids so metal kettles hold heat!
+                let relax = match elem {
+                    Element::Lava | Element::MoltenMetal => 0.0,
+                    Element::Ice => 0.0004,
+                    Element::Empty => 0.010,
+                    Element::Smoke | Element::Steam => 0.004,
+                    _ => 0.0012,
+                };
+                if relax > 0.0 {
+                    next += (AMBIENT_TEMP - next) * relax;
                 }
                 self.temp[i] = next.clamp(-50.0, 2400.0);
             }
@@ -1359,10 +1475,10 @@ impl World {
                     b = (b as f32 * fade + 26.0 * (1.0 - fade)) as i32;
                 }
                 Element::Steam => {
-                    let fade = (cell.life as f32 / 140.0).clamp(0.35, 1.0);
-                    r = (r as f32 * fade + 22.0 * (1.0 - fade)) as i32;
-                    g = (g as f32 * fade + 26.0 * (1.0 - fade)) as i32;
-                    b = (b as f32 * fade + 36.0 * (1.0 - fade)) as i32;
+                    let fade = (cell.life as f32 / 150.0).clamp(0.42, 1.0);
+                    r = (232.0 * fade + 32.0 * (1.0 - fade)) as i32;
+                    g = (242.0 * fade + 36.0 * (1.0 - fade)) as i32;
+                    b = (252.0 * fade + 48.0 * (1.0 - fade)) as i32;
                 }
                 Element::Spark => {
                     r = 255;
@@ -1386,11 +1502,36 @@ impl World {
                     g = (g + shimmer).min(255);
                 }
                 Element::Water => {
-                    let shimmer = (((i as u32).wrapping_add(fc)) & 31) as i32;
-                    if shimmer < 2 {
-                        r += 24;
-                        g += 28;
-                        b += 26;
+                    if t >= 90.0 {
+                        // Vigorous boiling water: bright frothy bubbles!
+                        let bubble = ((i as u32).wrapping_add(fc * 7)) & 15;
+                        if bubble < 4 {
+                            r = 215;
+                            g = 236;
+                            b = 252;
+                        } else {
+                            r += 34;
+                            g += 46;
+                            b += 28;
+                        }
+                    } else if t > 60.0 {
+                        // Simmering warm water: subtle cyan-white agitation
+                        let heat_f = ((t - 60.0) / 30.0).clamp(0.0, 1.0);
+                        let shimmer = (((i as u32).wrapping_add(fc * 3)) & 31) as i32;
+                        r += (heat_f * 24.0) as i32;
+                        g += (heat_f * 30.0) as i32;
+                        if shimmer < 3 {
+                            r += 26;
+                            g += 32;
+                            b += 24;
+                        }
+                    } else {
+                        let shimmer = (((i as u32).wrapping_add(fc)) & 31) as i32;
+                        if shimmer < 2 {
+                            r += 24;
+                            g += 28;
+                            b += 26;
+                        }
                     }
                 }
                 Element::Clone => {
@@ -1413,12 +1554,12 @@ impl World {
                 _ => {}
             }
 
-            // Thermal incandescence on hot metal/stone/sand
-            if t > 380.0 && matches!(elem, Element::Metal | Element::Stone | Element::Sand | Element::Glass) {
-                let heat = ((t - 380.0) / 1100.0).clamp(0.0, 1.0);
-                r += (heat * 170.0) as i32;
-                g += (heat * heat * 90.0) as i32;
-                b -= (heat * 60.0) as i32;
+            // Thermal incandescence on hot metal/stone/sand/glass (visible warm glow starting ~220°C)
+            if t > 220.0 && matches!(elem, Element::Metal | Element::Stone | Element::Sand | Element::Glass) {
+                let heat = ((t - 220.0) / 1150.0).clamp(0.0, 1.0);
+                r += (heat * 190.0) as i32;
+                g += (heat * heat * 105.0) as i32;
+                b -= (heat * 65.0) as i32;
             }
 
             // Electrical highlight on charged conductors!
@@ -1488,15 +1629,158 @@ impl World {
 fn temp_to_rgb(t: f32) -> (u8, u8, u8) {
     if t < 0.0 {
         let f = ((-t) / 40.0).clamp(0.0, 1.0);
-        ((20.0 * (1.0 - f)) as u8, (140.0 + 90.0 * f) as u8, 255)
-    } else if t < 120.0 {
-        let f = (t / 120.0).clamp(0.0, 1.0);
-        ((25.0 + f * 95.0) as u8, (55.0 + f * 120.0) as u8, (165.0 - f * 75.0) as u8)
-    } else if t < 500.0 {
-        let f = ((t - 120.0) / 380.0).clamp(0.0, 1.0);
-        ((120.0 + f * 135.0) as u8, (175.0 - f * 50.0) as u8, (90.0 - f * 85.0) as u8)
+        ((16.0 * (1.0 - f)) as u8, (130.0 + 95.0 * f) as u8, 255)
+    } else if t < 100.0 {
+        let f = (t / 100.0).clamp(0.0, 1.0);
+        ((20.0 + f * 180.0) as u8, (50.0 + f * 175.0) as u8, (180.0 - f * 145.0) as u8)
+    } else if t < 400.0 {
+        let f = ((t - 100.0) / 300.0).clamp(0.0, 1.0);
+        ((200.0 + f * 55.0) as u8, (225.0 - f * 125.0) as u8, (35.0 - f * 30.0) as u8)
     } else {
-        let f = ((t - 500.0) / 1100.0).clamp(0.0, 1.0);
-        (255, (125.0 + f * 130.0) as u8, (f * 230.0) as u8)
+        let f = ((t - 400.0) / 1100.0).clamp(0.0, 1.0);
+        (255, (100.0 + f * 155.0) as u8, (f * 235.0) as u8)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::presets;
+
+    #[test]
+    fn metal_kettle_boils_water_over_fire() {
+        let mut w = World::new(120, 90);
+        // Build a 4px-thick metal kettle filled with water
+        for x in 40..=80 {
+            for y in 45..=48 {
+                w.set_cell(x, y, Element::Metal);
+            }
+        }
+        for y in 26..=44 {
+            w.set_cell(40, y, Element::Metal);
+            w.set_cell(41, y, Element::Metal);
+            w.set_cell(79, y, Element::Metal);
+            w.set_cell(80, y, Element::Metal);
+        }
+        for y in 34..=44 {
+            for x in 42..=78 {
+                w.set_cell(x, y, Element::Water);
+            }
+        }
+        // Place burning coal right beneath the metal bottom (1px air gap too!)
+        for x in 44..=76 {
+            w.set_cell(x, 51, Element::Coal);
+            w.set_cell(x, 52, Element::Coal);
+        }
+        w.ignite(60, 51, 18);
+
+        let mut ever_had_steam = false;
+        let mut max_water_temp = 0.0f32;
+        for _ in 0..320 {
+            // Keep fire alive under the kettle just like a stove
+            for x in (46..=74).step_by(4) {
+                if w.get(x, 50) == Element::Empty {
+                    w.set_cell(x, 50, Element::Fire);
+                }
+            }
+            w.step();
+            for i in 0..w.cells.len() {
+                let e = w.cells[i].elem;
+                if e == Element::Steam {
+                    ever_had_steam = true;
+                }
+                if e == Element::Water && w.temp[i] > max_water_temp {
+                    max_water_temp = w.temp[i];
+                }
+            }
+        }
+        assert!(
+            max_water_temp >= 98.0,
+            "Water inside metal kettle should reach boiling temp, got {max_water_temp}"
+        );
+        assert!(ever_had_steam, "Water inside metal kettle should boil into Steam");
+    }
+
+    #[test]
+    fn steam_bubbles_up_through_water() {
+        let mut w = World::new(60, 60);
+        // Box holding a tall column of water
+        for x in 20..=40 {
+            w.set_cell(x, 45, Element::Metal);
+        }
+        for y in 15..=45 {
+            w.set_cell(20, y, Element::Metal);
+            w.set_cell(40, y, Element::Metal);
+        }
+        for y in 20..=44 {
+            for x in 21..=39 {
+                w.set_cell(x, y, Element::Water);
+            }
+        }
+        // Inject steam bubbles at the bottom of the water
+        for x in 27..=33 {
+            w.set_cell(x, 43, Element::Steam);
+            let i = w.idx(x as usize, 43);
+            w.temp[i] = 120.0;
+        }
+        for _ in 0..60 {
+            w.step();
+        }
+        // At least one steam bubble should have risen above y = 30
+        let risen = (0..30).any(|y| (21..=39).any(|x| w.get(x, y) == Element::Steam));
+        assert!(risen, "Steam should bubble upward through water");
+    }
+
+    #[test]
+    fn kettle_preset_produces_steam_and_stays_bounded() {
+        let mut w = World::new(320, 180);
+        presets::load_preset(&mut w, "kettle");
+        let mut steam_count = 0usize;
+        for _ in 0..160 {
+            w.step();
+            steam_count = steam_count.max(
+                w.cells.iter().filter(|c| c.elem == Element::Steam).count(),
+            );
+        }
+        assert!(steam_count > 10, "Kettle preset should actively produce steam, got {steam_count}");
+        assert!(
+            w.temp.iter().all(|t| t.is_finite() && *t >= -50.0 && *t <= 2400.0),
+            "Temperatures must remain finite and clamped"
+        );
+    }
+
+    #[test]
+    fn cold_steam_condenses_near_ice() {
+        let mut w = World::new(40, 40);
+        for x in 15..=25 {
+            w.set_cell(x, 15, Element::Ice);
+        }
+        for x in 17..=23 {
+            w.set_cell(x, 16, Element::Steam);
+        }
+        for _ in 0..40 {
+            w.step();
+        }
+        let water_near_ice = (16..=39).any(|y| (10..=30).any(|x| w.get(x, y) == Element::Water));
+        assert!(water_near_ice, "Steam touching ice should condense into water");
+    }
+
+    #[test]
+    fn heat_diffusion_weights_conserve_uniform_temperature() {
+        let mut w = World::new(20, 20);
+        for y in 0..20 {
+            for x in 0..20 {
+                w.set_cell(x, y, Element::Metal);
+                let i = w.idx(x as usize, y as usize);
+                w.temp[i] = 200.0;
+            }
+        }
+        w.diffuse_heat();
+        let center_temp = w.get_temp(10, 10);
+        // Should only relax gently toward ambient (0.0012 * (22 - 200) = -0.2136°C), NOT drop by 4%!
+        assert!(
+            center_temp > 199.0 && center_temp < 200.1,
+            "Uniform metal block should conserve heat, got {center_temp}"
+        );
     }
 }

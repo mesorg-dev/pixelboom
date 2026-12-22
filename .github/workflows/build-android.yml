@@ -27,6 +27,23 @@ jobs:
             rust/target
           key: ${{ runner.os }}-cargo-android-${{ hashFiles('rust/Cargo.lock') }}
 
+      - name: Run Rust physics unit tests
+        working-directory: rust
+        run: |
+          cat <<'EOF' > /tmp/pixelboom_test_main.rs
+          #![allow(dead_code)]
+          #[path = "elements.rs"]
+          mod elements;
+          #[path = "presets.rs"]
+          mod presets;
+          #[path = "world.rs"]
+          mod world;
+          EOF
+          cp /tmp/pixelboom_test_main.rs src/_ci_test_runner.rs
+          rustc --edition=2024 --test src/_ci_test_runner.rs -o /tmp/pixelboom_tests
+          rm -f src/_ci_test_runner.rs /tmp/pixelboom_test_main.rs
+          /tmp/pixelboom_tests --nocapture
+
       - name: Build libpixelboom.so (arm64-v8a)
         working-directory: rust
         env:

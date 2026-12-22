@@ -26,6 +26,67 @@ pub fn load_preset(w: &mut World, name: &str) {
     let gh = w.height as i32;
 
     match name {
+        "kettle" => {
+            // Stone ground
+            fill_rect(w, 0, gh - 12, gw - 1, gh - 1, Element::Stone);
+
+            let cx = gw / 2;
+            let base_y = gh - 13;
+
+            // Stone hearth walls holding the fire/coal under the kettle
+            fill_rect(w, cx - 54, base_y - 24, cx - 44, base_y, Element::Stone);
+            fill_rect(w, cx + 44, base_y - 24, cx + 54, base_y, Element::Stone);
+
+            // Glowing coal bed + active flames beneath the kettle bottom
+            fill_rect(w, cx - 40, base_y - 8, cx + 40, base_y, Element::Coal);
+            w.ignite(cx, base_y - 4, 40);
+            fill_rect(w, cx - 34, base_y - 18, cx + 34, base_y - 10, Element::Fire);
+
+            // Metal kettle resting on the stone hearth!
+            // Thick conductive bottom (5px) so the user immediately sees heat traveling through metal
+            let kx0 = cx - 46;
+            let kx1 = cx + 46;
+            let ky0 = base_y - 72;
+            let ky1 = base_y - 25;
+            fill_rect(w, kx0, ky0, kx1, ky1, Element::Metal);
+            fill_rect(w, kx0 + 5, ky0 + 4, kx1 - 5, ky1 - 5, Element::Empty);
+
+            // Spout opening on the right side (angled upward)
+            w.draw_line(kx1 - 3, ky0 + 20, kx1 + 26, ky0 + 6, 3, 1, Element::Metal, true);
+            w.draw_line(kx1 - 5, ky0 + 20, kx1 + 26, ky0 + 6, 1, 1, Element::Empty, true);
+            // Open mouth at the top-center of the kettle lid too
+            fill_rect(w, cx - 10, ky0, cx + 10, ky0 + 5, Element::Empty);
+
+            // Fill kettle cleanly below the spout opening so only steam shoots out!
+            fill_rect(w, kx0 + 5, ky1 - 24, kx1 - 5, ky1 - 5, Element::Water);
+
+            // Pre-warm the bottom slightly so bubbling starts fast!
+            for y in (ky1 - 6)..=ky1 {
+                for x in (kx0 + 8)..=(kx1 - 8) {
+                    if w.in_bounds(x, y) {
+                        let i = w.idx(x as usize, y as usize);
+                        w.temp[i] = 240.0;
+                    }
+                }
+            }
+            for y in (ky1 - 16)..=(ky1 - 6) {
+                for x in (kx0 + 8)..=(kx1 - 8) {
+                    if w.in_bounds(x, y) {
+                        let i = w.idx(x as usize, y as usize);
+                        w.temp[i] = 88.0;
+                    }
+                }
+            }
+
+            // Little glass condenser shelf above the spout so steam drips back as water too!
+            w.draw_line(kx1 + 12, ky0 - 30, kx1 + 52, ky0 - 20, 2, 0, Element::Glass, true);
+
+            // Extra water bucket on the left to pour/play with
+            fill_rect(w, 20, base_y - 42, 68, base_y, Element::Glass);
+            fill_rect(w, 24, base_y - 42, 64, base_y - 4, Element::Empty);
+            fill_rect(w, 24, base_y - 26, 64, base_y - 4, Element::Water);
+            fill_rect(w, 34, base_y - 36, 54, base_y - 28, Element::Ice);
+        }
         "bunker" | "bomb_house" => {
             // Solid stone ground
             fill_rect(w, 0, gh - 14, gw - 1, gh - 1, Element::Stone);
