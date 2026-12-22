@@ -237,6 +237,96 @@ pub fn load_preset(w: &mut World, name: &str) {
             // Spark at the start of the wire!
             w.ignite(20, ys[0], 2);
         }
+        "fireworks" => {
+            // Stone ground
+            fill_rect(w, 0, gh - 10, gw - 1, gh - 1, Element::Stone);
+
+            // Row of firework mortar tubes launched by a Battery & staggered fuses!
+            fill_rect(w, 24, gh - 18, 30, gh - 11, Element::Battery);
+            w.draw_line(30, gh - 14, gw - 28, gh - 14, 0, 1, Element::Metal, true);
+
+            for i in 0..9 {
+                let px = 48 + i * 28;
+                // Mortar base
+                fill_rect(w, px - 5, gh - 30, px + 5, gh - 15, Element::Metal);
+                fill_rect(w, px - 3, gh - 30, px + 3, gh - 19, Element::Empty);
+                // Rocket payload
+                fill_rect(w, px - 2, gh - 26, px + 2, gh - 21, Element::Firework);
+                // Connecting fuse of varying height so they launch in sequence!
+                let fuse_y = gh - 14 - (i % 3) * 2;
+                w.draw_line(px, gh - 14, px, gh - 20, 0, 1, Element::Fuse, true);
+                if i % 4 == 3 {
+                    // Surprise TNT mini-pile near the flank!
+                    w.set_cell(px, fuse_y, Element::Fuse);
+                }
+            }
+
+            // Twin TNT finale boxes on far right
+            fill_rect(w, gw - 36, gh - 22, gw - 20, gh - 11, Element::Tnt);
+            w.draw_line(gw - 38, gh - 14, gw - 36, gh - 14, 0, 1, Element::Fuse, true);
+            w.ignite(32, gh - 14, 2);
+        }
+        "weather" => {
+            // Rocky mountain valley + lake + trees + lightning rod + mercury pond
+            fill_rect(w, 0, gh - 12, gw - 1, gh - 1, Element::Stone);
+            fill_rect(w, 0, gh - 26, 78, gh - 13, Element::Stone);
+            fill_rect(w, 224, gh - 32, gw - 1, gh - 13, Element::Stone);
+
+            // Water lake in the valley
+            fill_rect(w, 79, gh - 28, 178, gh - 13, Element::Water);
+            fill_rect(w, 79, gh - 16, 178, gh - 13, Element::Sand);
+
+            // Heavy shiny Mercury pool inside stone cup on the right
+            fill_rect(w, 184, gh - 28, 220, gh - 13, Element::Stone);
+            fill_rect(w, 188, gh - 28, 216, gh - 17, Element::Empty);
+            fill_rect(w, 188, gh - 24, 216, gh - 17, Element::Mercury);
+            // Floating sand on top of mercury!
+            fill_rect(w, 194, gh - 28, 210, gh - 25, Element::Sand);
+
+            // Trees on left hill
+            for tx in [22, 46, 66] {
+                fill_rect(w, tx - 1, gh - 46, tx + 1, gh - 27, Element::Wood);
+                fill_circle(w, tx, gh - 50, 9, Element::Plant);
+            }
+
+            // Lightning rod wired straight to a buried TNT cave!
+            w.draw_line(266, 68, 266, gh - 33, 0, 1, Element::Metal, true);
+            fill_rect(w, 256, gh - 24, 282, gh - 14, Element::Tnt);
+            w.draw_line(266, gh - 33, 266, gh - 24, 0, 1, Element::Metal, true);
+
+            // Storm clouds across the sky!
+            for (cx, cy, r) in [(58, 34, 18), (82, 32, 16), (132, 38, 20), (158, 35, 16), (222, 36, 19), (262, 34, 18)] {
+                fill_circle(w, cx, cy, r, Element::Cloud);
+            }
+            // Charge the right storm cloud with a battery spark
+            w.ignite(262, 34, 3);
+        }
+        "cryo" => {
+            // Stone ground
+            fill_rect(w, 0, gh - 10, gw - 1, gh - 1, Element::Stone);
+
+            // Left: Glass tank of Liquid Nitrogen (-196°C) above water/lava!
+            fill_rect(w, 24, 28, 110, 76, Element::Glass);
+            fill_rect(w, 28, 28, 106, 72, Element::Empty);
+            fill_rect(w, 28, 42, 106, 72, Element::Ln2);
+
+            // Center: Bubbling lava pool waiting to be flash-frozen
+            fill_rect(w, 28, gh - 38, 162, gh - 11, Element::Stone);
+            fill_rect(w, 32, gh - 38, 158, gh - 15, Element::Empty);
+            fill_rect(w, 32, gh - 28, 158, gh - 15, Element::Lava);
+
+            // Right: Salt water desalination kettle!
+            let kx0 = 196;
+            let kx1 = 290;
+            let ky0 = gh - 78;
+            let ky1 = gh - 34;
+            fill_rect(w, kx0 - 4, gh - 18, kx1 + 4, gh - 11, Element::Coal);
+            w.ignite((kx0 + kx1) / 2, gh - 14, 36);
+            fill_rect(w, kx0, ky0, kx1, ky1, Element::Metal);
+            fill_rect(w, kx0 + 5, ky0 + 4, kx1 - 5, ky1 - 5, Element::Empty);
+            fill_rect(w, kx0 + 36, ky0, kx0 + 56, ky0 + 5, Element::Empty);
+            fill_rect(w, kx0 + 5, ky1 - 22, kx1 - 5, ky1 - 5, Element::SaltWater);
+        }
         _ => {}
     }
 

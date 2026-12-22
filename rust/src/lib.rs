@@ -143,6 +143,53 @@ impl PixelSim {
     }
 
     #[func]
+    fn draw_rect(
+        &mut self,
+        x0: i32,
+        y0: i32,
+        x1: i32,
+        y1: i32,
+        thickness: i32,
+        filled: bool,
+        elem_id: i32,
+        replace: bool,
+    ) {
+        let elem = Element::from_u8(elem_id.clamp(0, 255) as u8);
+        self.world.draw_rect(x0, y0, x1, y1, thickness, filled, elem, replace);
+    }
+
+    #[func]
+    fn flood_fill(&mut self, x: i32, y: i32, elem_id: i32) -> i32 {
+        let elem = Element::from_u8(elem_id.clamp(0, 255) as u8);
+        self.world.flood_fill(x, y, elem) as i32
+    }
+
+    #[func]
+    fn push_undo(&mut self) {
+        self.world.push_undo();
+    }
+
+    #[func]
+    fn undo(&mut self) -> bool {
+        self.world.undo()
+    }
+
+    #[func]
+    fn redo(&mut self) -> bool {
+        self.world.redo()
+    }
+
+    #[func]
+    fn can_undo(&self) -> bool {
+        self.world.can_undo()
+    }
+
+    #[func]
+    fn can_redo(&self) -> bool {
+        self.world.can_redo()
+    }
+
+    #[func]
     fn save_snapshot(&mut self) {
         self.world.save_snapshot();
     }

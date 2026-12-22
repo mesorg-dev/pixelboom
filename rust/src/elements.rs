@@ -28,10 +28,19 @@ pub enum Element {
     MoltenMetal = 24,
     Clone = 25,
     Void = 26,
+    Tnt = 27,
+    Ln2 = 28,
+    Salt = 29,
+    SaltWater = 30,
+    Battery = 31,
+    Firework = 32,
+    Napalm = 33,
+    Mercury = 34,
+    Cloud = 35,
 }
 
 impl Element {
-    pub const COUNT: usize = 27;
+    pub const COUNT: usize = 36;
 
     #[inline]
     pub fn from_u8(v: u8) -> Self {
@@ -86,12 +95,20 @@ impl Element {
 
     #[inline]
     pub fn conducts_electricity(self) -> bool {
-        matches!(self, Element::Metal | Element::MoltenMetal | Element::Water)
+        matches!(
+            self,
+            Element::Metal
+                | Element::MoltenMetal
+                | Element::Water
+                | Element::SaltWater
+                | Element::Mercury
+                | Element::Battery
+        )
     }
 
     #[inline]
     pub fn is_explosive(self) -> bool {
-        matches!(self, Element::Gunpowder | Element::Nitro | Element::C4)
+        matches!(self, Element::Gunpowder | Element::Nitro | Element::C4 | Element::Tnt)
     }
 
     #[inline]
@@ -539,6 +556,141 @@ pub const ELEMENTS: [ElementMeta; Element::COUNT] = [
         acid_resistance: 255,
         default_temp: 22.0,
         description: "Поглощает всё, что касается его",
+        palette_visible: true,
+    },
+    ElementMeta {
+        id: 27,
+        key: "tnt",
+        name: "TNT",
+        category: "Взрывчатка",
+        color: [204, 48, 42],
+        color_jitter: 14,
+        kind: ElementKind::Solid,
+        density: 86,
+        blast_resistance: 0.08,
+        acid_resistance: 45,
+        default_temp: 22.0,
+        description: "Мощнейший динамит! Цепная детонация и осколки",
+        palette_visible: true,
+    },
+    ElementMeta {
+        id: 28,
+        key: "ln2",
+        name: "Азот",
+        category: "Жидкости",
+        color: [122, 224, 255],
+        color_jitter: 14,
+        kind: ElementKind::Liquid,
+        density: 26,
+        blast_resistance: 0.1,
+        acid_resistance: 200,
+        default_temp: -196.0,
+        description: "Жидкий азот (-196°C). Мгновенно морозит воду и лаву",
+        palette_visible: true,
+    },
+    ElementMeta {
+        id: 29,
+        key: "salt",
+        name: "Соль",
+        category: "Сыпучие",
+        color: [236, 238, 244],
+        color_jitter: 10,
+        kind: ElementKind::Powder,
+        density: 56,
+        blast_resistance: 0.2,
+        acid_resistance: 25,
+        default_temp: 22.0,
+        description: "Растворяется в воде (рассол) и топит лёд",
+        palette_visible: true,
+    },
+    ElementMeta {
+        id: 30,
+        key: "salt_water",
+        name: "Рассол",
+        category: "Жидкости",
+        color: [62, 168, 212],
+        color_jitter: 12,
+        kind: ElementKind::Liquid,
+        density: 33,
+        blast_resistance: 0.15,
+        acid_resistance: 25,
+        default_temp: 18.0,
+        description: "Солёная вода. Отлично проводит ток, при кипении оставляет соль",
+        palette_visible: true,
+    },
+    ElementMeta {
+        id: 31,
+        key: "battery",
+        name: "Батарея",
+        category: "Огонь/Ток",
+        color: [128, 98, 238],
+        color_jitter: 10,
+        kind: ElementKind::Solid,
+        density: 120,
+        blast_resistance: 0.72,
+        acid_resistance: 80,
+        default_temp: 24.0,
+        description: "Постоянно даёт импульсы тока в металл, воду и ртуть",
+        palette_visible: true,
+    },
+    ElementMeta {
+        id: 32,
+        key: "firework",
+        name: "Салют",
+        category: "Взрывчатка",
+        color: [248, 86, 162],
+        color_jitter: 22,
+        kind: ElementKind::Powder,
+        density: 52,
+        blast_resistance: 0.05,
+        acid_resistance: 20,
+        default_temp: 22.0,
+        description: "При поджоге взлетает ракетой и взрывается цветным салютом!",
+        palette_visible: true,
+    },
+    ElementMeta {
+        id: 33,
+        key: "napalm",
+        name: "Напалм",
+        category: "Взрывчатка",
+        color: [176, 86, 26],
+        color_jitter: 16,
+        kind: ElementKind::Liquid,
+        density: 42,
+        blast_resistance: 0.08,
+        acid_resistance: 60,
+        default_temp: 22.0,
+        description: "Густая липкая горючая смесь. Горит очень долго и жарко",
+        palette_visible: true,
+    },
+    ElementMeta {
+        id: 34,
+        key: "mercury",
+        name: "Ртуть",
+        category: "Жидкости",
+        color: [192, 200, 212],
+        color_jitter: 12,
+        kind: ElementKind::Liquid,
+        density: 85,
+        blast_resistance: 0.35,
+        acid_resistance: 180,
+        default_temp: 22.0,
+        description: "Сверхтяжёлый жидкий металл. Проводит ток и тепло!",
+        palette_visible: true,
+    },
+    ElementMeta {
+        id: 35,
+        key: "cloud",
+        name: "Облако",
+        category: "Особые",
+        color: [226, 234, 246],
+        color_jitter: 12,
+        kind: ElementKind::Gas,
+        density: -12,
+        blast_resistance: 0.0,
+        acid_resistance: 255,
+        default_temp: 10.0,
+        description: "Небесное облако: идёт дождь, от тока бьёт молнией!",
         palette_visible: true,
     },
 ];

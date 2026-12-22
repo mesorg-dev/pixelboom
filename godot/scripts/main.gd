@@ -4,7 +4,7 @@ const SIM_WIDTH := 320
 const SIM_HEIGHT := 180
 const SETTINGS_PATH := "user://settings.cfg"
 
-enum ToolMode { DRAW, ERASE, IGNITE, EXPLODE, PICK }
+enum ToolMode { DRAW, LINE, RECT, FILL, ERASE, IGNITE, EXPLODE, PICK, PAN }
 
 const SPEED_STEPS := [0.1, 0.25, 0.5, 1.0, 2.0]
 const SPEED_LABELS := ["0.1x", "0.25x", "0.5x", "1x", "2x"]
@@ -24,14 +24,17 @@ var elem_categories: Dictionary = {}
 var category_buttons: Dictionary = {}
 var speed_buttons: Dictionary = {}
 var scale_buttons: Dictionary = {}
+var tool_buttons: Dictionary = {}
 
 # Persistent / shared UI state
 var active_category: String = "Все"
 var selected_elem: int = 7 # Порох по умолчанию
 var brush_radius: int = 5
 var brush_shape: int = 0 # 0 = circle, 1 = square
+var rect_filled: bool = false
 var replace_mode: bool = false
 var heat_view: bool = false
+var show_grid: bool = true
 var paused: bool = false
 var tool_mode: int = ToolMode.DRAW
 var sim_speed_idx: int = 3 # 1x default
@@ -44,18 +47,35 @@ var menu_hidden: bool = false
 var palette_hidden: bool = false
 var drawer_open: bool = false
 
-# Mouse state (desktop)
+# Camera zoom & pan state (1x..8x!)
+var cam_zoom: float = 1.0
+var cam_center: Vector2 = Vector2(SIM_WIDTH * 0.5, SIM_HEIGHT * 0.5)
+const MIN_ZOOM := 1.0
+const MAX_ZOOM := 8.0
+
+# Desktop pointer state
 var drawing: bool = false
 var erasing: bool = false
-var line_mode: bool = false
-var line_start: Vector2i = Vector2i.ZERO
+var panning_mouse: bool = false
+var pan_last_pos: Vector2 = Vector2.ZERO
+var shape_dragging: bool = false
+var shape_start: Vector2i = Vector2i(-1, -1)
+var shape_end: Vector2i = Vector2i(-1, -1)
 var last_grid_pos: Vector2i = Vector2i(-1, -1)
 var hover_grid_pos: Vector2i = Vector2i(-1, -1)
 var inspect_grid_pos: Vector2i = Vector2i(-1, -1)
 var mouse_in_canvas: bool = false
 
-# Multi-touch state (Android)
-var touch_last_pos: Dictionary = {}
+# Multi-touch & pinch-zoom state (Android)
+var active_touches: Dictionary = {} # touch_index -> canvas_holder local Vector2
+var touch_last_grid: Dictionary = {} # touch_index -> Vector2i
+var pinch_active: bool = false
+var pinch_prev_dist: float = 0.0
+var pinch_prev_mid: Vector2 = Vector2.ZERO
+var touch_shape_id: int = -1
+var touch_pan_id: int = -1
+var touch_pan_last: Vector2 = Vector2.ZERO
+
 var last_haptic_ms: int = 0
 var prev_shake: float = 0.0
 
@@ -70,6 +90,7 @@ var drawer_panel: PanelContainer
 var floating_hud: Control
 var floating_lbl_status: Label
 var floating_btn_speed: Button
+var floating_btn_zoom: Button
 var floating_btn_pause: Button
 var btn_palette_toggle: Button
 var btn_drawer_toggle: Button
@@ -78,18 +99,19 @@ var canvas_holder: Control
 var canvas_rect: TextureRect
 var cursor_overlay: Control
 
+var btn_undo: Button
+var btn_drawer_undo: Button
+var btn_drawer_redo: Button
+var btn_zoom_reset: Button
 var btn_pause: Button
 var btn_drawer_pause: Button
 var btn_speed: Button
 var btn_gravity: Button
 var btn_heat: Button
 var btn_replace: Button
+var btn_rect_fill: Button
+var btn_grid: Button
 var btn_shape: Button
-var btn_tool_draw: Button
-var btn_tool_erase: Button
-var btn_tool_ignite: Button
-var btn_tool_explode: Button
-var btn_tool_pick: Button
 
 var slider_brush: HSlider
 var lbl_brush: Label
@@ -123,25 +145,30 @@ func _ready() -> void:
 	texture = ImageTexture.create_from_image(image)
 
 	_rebuild_ui()
-	get_viewport().size_changed.connect(_apply_safe_area)
+	get_viewport().size_changed.connect(_on_viewport_resized)
 
 	sim.load_preset("bunker")
 	_select_element(selected_elem)
 	_refresh_canvas()
-	_show_toast("Попробуй сцену «Чайник» в меню «Ещё» — вода кипит и пускает пар!")
+	_show_toast("Щипок двумя пальцами — зум и обзор! В «Ещё»: Салют, Чайник, Погода, Азот")
+
+func _on_viewport_resized() -> void:
+	_apply_safe_area()
+	_update_canvas_transform()
 
 func _load_settings() -> void:
 	var cfg := ConfigFile.new()
 	if cfg.load(SETTINGS_PATH) == OK:
 		ui_scale_mode = clampi(int(cfg.get_value("ui", "scale_mode", ui_scale_mode)), 0, 2)
+		show_grid = bool(cfg.get_value("ui", "show_grid", true))
 
 func _save_settings() -> void:
 	var cfg := ConfigFile.new()
 	cfg.set_value("ui", "scale_mode", ui_scale_mode)
+	cfg.set_value("ui", "show_grid", show_grid)
 	cfg.save(SETTINGS_PATH)
 
 func _m() -> Dictionary:
-	# Layout metrics tuned for landscape Android phones (1280x720 virtual height)
 	match ui_scale_mode:
 		0: # M (desktop / compact)
 			return {
@@ -150,7 +177,7 @@ func _m() -> Dictionary:
 				"chip_w": 82, "chip_h": 40,
 				"pad_x": 10, "pad_y": 5, "sep": 6,
 				"slider_w": 110, "slider_h": 28, "grabber": 20, "track": 6,
-				"bar_pad": 5, "drawer_w": 520, "btn_pad_x": 11,
+				"bar_pad": 5, "drawer_w": 560, "btn_pad_x": 11,
 				"float_pad": 10, "chip_border": 7,
 			}
 		2: # XL (maximum comfort)
@@ -160,7 +187,7 @@ func _m() -> Dictionary:
 				"chip_w": 126, "chip_h": 64,
 				"pad_x": 12, "pad_y": 7, "sep": 8,
 				"slider_w": 165, "slider_h": 48, "grabber": 34, "track": 10,
-				"bar_pad": 7, "drawer_w": 760, "btn_pad_x": 16,
+				"bar_pad": 7, "drawer_w": 780, "btn_pad_x": 15,
 				"float_pad": 14, "chip_border": 10,
 			}
 		_: # L (default on Android!)
@@ -170,7 +197,7 @@ func _m() -> Dictionary:
 				"chip_w": 108, "chip_h": 54,
 				"pad_x": 10, "pad_y": 6, "sep": 7,
 				"slider_w": 140, "slider_h": 42, "grabber": 28, "track": 8,
-				"bar_pad": 6, "drawer_w": 660, "btn_pad_x": 14,
+				"bar_pad": 6, "drawer_w": 680, "btn_pad_x": 13,
 				"float_pad": 12, "chip_border": 9,
 			}
 
@@ -182,8 +209,9 @@ func _rebuild_ui() -> void:
 	category_buttons.clear()
 	speed_buttons.clear()
 	scale_buttons.clear()
+	tool_buttons.clear()
 
-	var m := _m()
+	var m: Dictionary = _m()
 
 	ui_root = Control.new()
 	ui_root.set_anchors_preset(Control.PRESET_FULL_RECT)
@@ -206,23 +234,24 @@ func _rebuild_ui() -> void:
 	root_vbox.mouse_filter = Control.MOUSE_FILTER_PASS
 	safe_margin.add_child(root_vbox)
 
-	# --- TOP BAR (big, clean, swipe-friendly) ---
+	# --- TOP BAR ---
 	top_panel = PanelContainer.new()
 	top_panel.add_theme_stylebox_override("panel", _make_panel_style(Color(0.08, 0.098, 0.135), Color(0.20, 0.25, 0.34), 0, 1))
 	root_vbox.add_child(top_panel)
 
-	var top_outer := HBoxContainer.new()
-	top_outer.add_theme_constant_override("separation", m["sep"])
 	var top_outer_margin := MarginContainer.new()
-	top_outer_margin.add_theme_constant_override("margin_left", m["pad_x"])
-	top_outer_margin.add_theme_constant_override("margin_right", m["pad_x"])
-	top_outer_margin.add_theme_constant_override("margin_top", m["bar_pad"])
-	top_outer_margin.add_theme_constant_override("margin_bottom", m["bar_pad"])
+	top_outer_margin.add_theme_constant_override("margin_left", int(m["pad_x"]))
+	top_outer_margin.add_theme_constant_override("margin_right", int(m["pad_x"]))
+	top_outer_margin.add_theme_constant_override("margin_top", int(m["bar_pad"]))
+	top_outer_margin.add_theme_constant_override("margin_bottom", int(m["bar_pad"]))
 	top_panel.add_child(top_outer_margin)
+
+	var top_outer := HBoxContainer.new()
+	top_outer.add_theme_constant_override("separation", int(m["sep"]))
 	top_outer_margin.add_child(top_outer)
 
-	# Pinned left controls: hide menu + more drawer
-	var btn_hide := _make_btn("Скрыть", "Скрыть всё меню для полного экрана [H]", m)
+	# Pinned left controls
+	var btn_hide := _make_btn("Скрыть", "Скрыть меню для полного экрана [H]", m)
 	btn_hide.pressed.connect(_toggle_menu_hidden)
 	_apply_accent_btn_style(btn_hide, Color(0.16, 0.20, 0.28), Color(0.35, 0.44, 0.58), m)
 	top_outer.add_child(btn_hide)
@@ -231,50 +260,51 @@ func _rebuild_ui() -> void:
 	btn_drawer_toggle.pressed.connect(_toggle_drawer)
 	top_outer.add_child(btn_drawer_toggle)
 
+	btn_undo = _make_btn("Назад", "Отменить последнее действие [Ctrl+Z]", m)
+	btn_undo.pressed.connect(_do_undo)
+	top_outer.add_child(btn_undo)
+
 	top_outer.add_child(_make_vsep(m))
 
-	# Swipeable middle strip: core tools + brush size
+	# Swipeable middle strip: drawing/shape/zoom tools + brush size
 	var top_scroll := ScrollContainer.new()
 	top_scroll.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	top_scroll.vertical_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
 	top_scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_AUTO
-	top_scroll.custom_minimum_size = Vector2(0, m["btn_h"] + 2)
+	top_scroll.custom_minimum_size = Vector2(0, int(m["btn_h"]) + 2)
 	top_outer.add_child(top_scroll)
 
 	var top_bar := HBoxContainer.new()
-	top_bar.add_theme_constant_override("separation", m["sep"])
+	top_bar.add_theme_constant_override("separation", int(m["sep"]))
 	top_bar.size_flags_vertical = Control.SIZE_SHRINK_CENTER
 	top_scroll.add_child(top_bar)
 
-	btn_tool_draw = _make_toggle_btn("Кисть", "Рисовать выбранным элементом [D]", tool_mode == ToolMode.DRAW, m, true)
-	btn_tool_draw.pressed.connect(func(): _set_tool(ToolMode.DRAW))
-	top_bar.add_child(btn_tool_draw)
-
-	btn_tool_erase = _make_toggle_btn("Ластик", "Стирать материалы", tool_mode == ToolMode.ERASE, m, true)
-	btn_tool_erase.pressed.connect(func(): _set_tool(ToolMode.ERASE))
-	top_bar.add_child(btn_tool_erase)
-
-	btn_tool_ignite = _make_toggle_btn("Огонь", "Поджечь / нагреть / пустить искру [E]", tool_mode == ToolMode.IGNITE, m, true)
-	btn_tool_ignite.pressed.connect(func(): _set_tool(ToolMode.IGNITE))
-	top_bar.add_child(btn_tool_ignite)
-
-	btn_tool_explode = _make_toggle_btn("Взрыв", "Нажми на экран для взрыва [X]", tool_mode == ToolMode.EXPLODE, m, true)
-	btn_tool_explode.pressed.connect(func(): _set_tool(ToolMode.EXPLODE))
-	top_bar.add_child(btn_tool_explode)
-
-	btn_tool_pick = _make_toggle_btn("Пипетка", "Взять материал под пальцем [Q]", tool_mode == ToolMode.PICK, m, true)
-	btn_tool_pick.pressed.connect(func(): _set_tool(ToolMode.PICK))
-	top_bar.add_child(btn_tool_pick)
+	for td in [
+		[ToolMode.DRAW, "Кисть", "Рисовать [D]"],
+		[ToolMode.LINE, "Линия", "Прямая линия [L]"],
+		[ToolMode.RECT, "Рамка", "Коробка / стена [K]"],
+		[ToolMode.FILL, "Заливка", "Залить замкнутую область [F]"],
+		[ToolMode.ERASE, "Ластик", "Стирать материалы"],
+		[ToolMode.IGNITE, "Огонь", "Поджечь / нагреть / искра [E]"],
+		[ToolMode.EXPLODE, "Взрыв", "Нажми для взрыва [X]"],
+		[ToolMode.PICK, "Пипетка", "Взять материал [Q]"],
+		[ToolMode.PAN, "Обзор", "Двигать камеру одним пальцем [V]"],
+	]:
+		var t_mode: int = int(td[0])
+		var tb := _make_toggle_btn(str(td[1]), str(td[2]), tool_mode == t_mode, m, true)
+		tb.pressed.connect(func(): _set_tool(t_mode))
+		top_bar.add_child(tb)
+		tool_buttons[t_mode] = tb
 
 	top_bar.add_child(_make_vsep(m))
 
 	btn_shape = _make_btn("●" if brush_shape == 0 else "■", "Форма кисти: круг / квадрат [B]", m, true)
-	btn_shape.custom_minimum_size = Vector2(m["btn_sq"], m["btn_h"])
+	btn_shape.custom_minimum_size = Vector2(int(m["btn_sq"]), int(m["btn_h"]))
 	btn_shape.pressed.connect(_toggle_shape)
 	top_bar.add_child(btn_shape)
 
 	var btn_minus := _make_btn("−", "Уменьшить кисть", m, true)
-	btn_minus.custom_minimum_size = Vector2(m["btn_sq"], m["btn_h"])
+	btn_minus.custom_minimum_size = Vector2(int(m["btn_sq"]), int(m["btn_h"]))
 	btn_minus.pressed.connect(func(): slider_brush.value = maxf(0.0, slider_brush.value - 1.0))
 	top_bar.add_child(btn_minus)
 
@@ -283,7 +313,7 @@ func _rebuild_ui() -> void:
 	slider_brush.max_value = 20
 	slider_brush.step = 1
 	slider_brush.value = brush_radius
-	slider_brush.custom_minimum_size = Vector2(m["slider_w"], m["slider_h"])
+	slider_brush.custom_minimum_size = Vector2(int(m["slider_w"]), int(m["slider_h"]))
 	slider_brush.size_flags_vertical = Control.SIZE_SHRINK_CENTER
 	slider_brush.mouse_filter = Control.MOUSE_FILTER_STOP
 	_style_slider(slider_brush, m)
@@ -295,7 +325,7 @@ func _rebuild_ui() -> void:
 	top_bar.add_child(slider_brush)
 
 	var btn_plus := _make_btn("+", "Увеличить кисть", m, true)
-	btn_plus.custom_minimum_size = Vector2(m["btn_sq"], m["btn_h"])
+	btn_plus.custom_minimum_size = Vector2(int(m["btn_sq"]), int(m["btn_h"]))
 	btn_plus.pressed.connect(func(): slider_brush.value = minf(20.0, slider_brush.value + 1.0))
 	top_bar.add_child(btn_plus)
 
@@ -304,13 +334,18 @@ func _rebuild_ui() -> void:
 	lbl_brush.custom_minimum_size = Vector2(58 if ui_scale_mode == 2 else (48 if ui_scale_mode == 1 else 36), 0)
 	lbl_brush.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	lbl_brush.add_theme_color_override("font_color", Color(0.90, 0.94, 1.0))
-	lbl_brush.add_theme_font_size_override("font_size", m["font"])
+	lbl_brush.add_theme_font_size_override("font_size", int(m["font"]))
 	top_bar.add_child(lbl_brush)
 
-	# Pinned right controls: speed cycle + pause
+	# Pinned right controls: zoom reset (only when zoomed!), speed cycle, pause
 	top_outer.add_child(_make_vsep(m))
 
-	btn_speed = _make_toggle_btn(SPEED_LABELS[sim_speed_idx], "Скорость времени (0.1x — 2x) [S]", sim_speed_idx != 3, m)
+	btn_zoom_reset = _make_toggle_btn("%.1fx" % cam_zoom, "Сбросить зум [0]", true, m)
+	btn_zoom_reset.pressed.connect(_reset_zoom)
+	_apply_accent_btn_style(btn_zoom_reset, Color(0.28, 0.36, 0.16), Color(0.72, 0.90, 0.38), m)
+	top_outer.add_child(btn_zoom_reset)
+
+	btn_speed = _make_toggle_btn(str(SPEED_LABELS[sim_speed_idx]), "Скорость времени (0.1x — 2x) [S]", sim_speed_idx != 3, m)
 	btn_speed.pressed.connect(_cycle_speed)
 	top_outer.add_child(btn_speed)
 
@@ -318,34 +353,34 @@ func _rebuild_ui() -> void:
 	btn_pause.pressed.connect(_toggle_pause)
 	top_outer.add_child(btn_pause)
 
-	# --- CENTER CANVAS ---
+	# --- CENTER CANVAS (supports smooth pinch-zoom & pan!) ---
 	canvas_holder = Control.new()
 	canvas_holder.size_flags_vertical = Control.SIZE_EXPAND_FILL
 	canvas_holder.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	canvas_holder.clip_contents = true
-	canvas_holder.mouse_filter = Control.MOUSE_FILTER_PASS
+	canvas_holder.mouse_filter = Control.MOUSE_FILTER_STOP
+	canvas_holder.mouse_entered.connect(func(): mouse_in_canvas = true)
+	canvas_holder.mouse_exited.connect(func():
+		mouse_in_canvas = false
+		cursor_overlay.queue_redraw()
+	)
+	canvas_holder.gui_input.connect(_on_canvas_gui_input)
+	canvas_holder.resized.connect(_update_canvas_transform)
 	root_vbox.add_child(canvas_holder)
 
 	canvas_rect = TextureRect.new()
 	canvas_rect.texture = texture
 	canvas_rect.texture_filter = CanvasItem.TEXTURE_FILTER_NEAREST
 	canvas_rect.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
-	canvas_rect.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_CENTERED
-	canvas_rect.set_anchors_preset(Control.PRESET_FULL_RECT)
-	canvas_rect.mouse_filter = Control.MOUSE_FILTER_STOP
-	canvas_rect.mouse_entered.connect(func(): mouse_in_canvas = true)
-	canvas_rect.mouse_exited.connect(func():
-		mouse_in_canvas = false
-		cursor_overlay.queue_redraw()
-	)
-	canvas_rect.gui_input.connect(_on_canvas_gui_input)
+	canvas_rect.stretch_mode = TextureRect.STRETCH_SCALE
+	canvas_rect.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	canvas_holder.add_child(canvas_rect)
 
 	cursor_overlay = Control.new()
 	cursor_overlay.set_anchors_preset(Control.PRESET_FULL_RECT)
 	cursor_overlay.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	cursor_overlay.draw.connect(_draw_cursor_overlay)
-	canvas_rect.add_child(cursor_overlay)
+	canvas_holder.add_child(cursor_overlay)
 
 	# Floating toast message
 	lbl_toast = Label.new()
@@ -355,7 +390,7 @@ func _rebuild_ui() -> void:
 	lbl_toast.offset_right = -20
 	lbl_toast.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	lbl_toast.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-	lbl_toast.add_theme_font_size_override("font_size", m["font_toast"])
+	lbl_toast.add_theme_font_size_override("font_size", int(m["font_toast"]))
 	lbl_toast.add_theme_color_override("font_color", Color(1.0, 0.92, 0.68, 0.96))
 	lbl_toast.add_theme_color_override("font_shadow_color", Color(0, 0, 0, 0.92))
 	lbl_toast.add_theme_constant_override("shadow_offset_x", 2)
@@ -370,23 +405,22 @@ func _rebuild_ui() -> void:
 	root_vbox.add_child(bot_panel)
 
 	var bot_margin := MarginContainer.new()
-	bot_margin.add_theme_constant_override("margin_left", m["pad_x"])
-	bot_margin.add_theme_constant_override("margin_right", m["pad_x"])
-	bot_margin.add_theme_constant_override("margin_top", m["bar_pad"])
-	bot_margin.add_theme_constant_override("margin_bottom", m["pad_y"])
+	bot_margin.add_theme_constant_override("margin_left", int(m["pad_x"]))
+	bot_margin.add_theme_constant_override("margin_right", int(m["pad_x"]))
+	bot_margin.add_theme_constant_override("margin_top", int(m["bar_pad"]))
+	bot_margin.add_theme_constant_override("margin_bottom", int(m["pad_y"]))
 	bot_panel.add_child(bot_margin)
 
 	var bot_vbox := VBoxContainer.new()
-	bot_vbox.add_theme_constant_override("separation", m["sep"])
+	bot_vbox.add_theme_constant_override("separation", int(m["sep"]))
 	bot_margin.add_child(bot_vbox)
 
-	# Top row of bottom bar: collapse palette button + swipeable category tabs + status badge
 	var tabs_outer := HBoxContainer.new()
-	tabs_outer.add_theme_constant_override("separation", m["sep"])
+	tabs_outer.add_theme_constant_override("separation", int(m["sep"]))
 	bot_vbox.add_child(tabs_outer)
 
 	btn_palette_toggle = _make_btn("▲" if palette_hidden else "▼", "Свернуть / развернуть палитру [Tab]", m)
-	btn_palette_toggle.custom_minimum_size = Vector2(m["btn_sq"], m["tab_h"])
+	btn_palette_toggle.custom_minimum_size = Vector2(int(m["btn_sq"]), int(m["tab_h"]))
 	btn_palette_toggle.pressed.connect(_toggle_palette_hidden)
 	tabs_outer.add_child(btn_palette_toggle)
 
@@ -394,19 +428,19 @@ func _rebuild_ui() -> void:
 	tabs_scroll.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	tabs_scroll.vertical_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
 	tabs_scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_AUTO
-	tabs_scroll.custom_minimum_size = Vector2(0, m["tab_h"] + 2)
+	tabs_scroll.custom_minimum_size = Vector2(0, int(m["tab_h"]) + 2)
 	tabs_outer.add_child(tabs_scroll)
 
 	var tabs_row := HBoxContainer.new()
-	tabs_row.add_theme_constant_override("separation", m["sep"])
+	tabs_row.add_theme_constant_override("separation", int(m["sep"]))
 	tabs_row.size_flags_vertical = Control.SIZE_SHRINK_CENTER
 	tabs_scroll.add_child(tabs_row)
 
 	for cat in CATEGORY_TABS:
-		var tb := _make_toggle_btn(cat, "", cat == active_category, m, true)
-		tb.custom_minimum_size = Vector2(0, m["tab_h"])
-		tb.add_theme_font_size_override("font_size", m["font_sm"])
-		var cat_name: String = cat
+		var cat_name: String = str(cat)
+		var tb := _make_toggle_btn(cat_name, "", cat_name == active_category, m, true)
+		tb.custom_minimum_size = Vector2(0, int(m["tab_h"]))
+		tb.add_theme_font_size_override("font_size", int(m["font_sm"]))
 		tb.pressed.connect(func():
 			if palette_hidden:
 				_toggle_palette_hidden()
@@ -416,13 +450,12 @@ func _rebuild_ui() -> void:
 		category_buttons[cat_name] = tb
 
 	lbl_status = Label.new()
-	lbl_status.add_theme_font_size_override("font_size", m["font_sm"])
+	lbl_status.add_theme_font_size_override("font_size", int(m["font_sm"]))
 	lbl_status.add_theme_color_override("font_color", Color(0.78, 0.86, 0.96))
 	lbl_status.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
 	lbl_status.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
 	tabs_outer.add_child(lbl_status)
 
-	# Collapsible palette body (material chips + selected description)
 	palette_content = VBoxContainer.new()
 	palette_content.add_theme_constant_override("separation", 4)
 	bot_vbox.add_child(palette_content)
@@ -430,33 +463,31 @@ func _rebuild_ui() -> void:
 	var scroll := ScrollContainer.new()
 	scroll.vertical_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
 	scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_AUTO
-	scroll.custom_minimum_size = Vector2(0, m["chip_h"] + 4)
+	scroll.custom_minimum_size = Vector2(0, int(m["chip_h"]) + 4)
 	palette_content.add_child(scroll)
 
 	palette_row = HBoxContainer.new()
-	palette_row.add_theme_constant_override("separation", m["sep"])
+	palette_row.add_theme_constant_override("separation", int(m["sep"]))
 	palette_row.size_flags_vertical = Control.SIZE_SHRINK_CENTER
 	scroll.add_child(palette_row)
 
 	lbl_selected = Label.new()
-	lbl_selected.add_theme_font_size_override("font_size", m["font_sm"])
+	lbl_selected.add_theme_font_size_override("font_size", int(m["font_sm"]))
 	lbl_selected.add_theme_color_override("font_color", Color(0.84, 0.90, 0.98))
 	lbl_selected.clip_text = true
 	palette_content.add_child(lbl_selected)
 
 	_build_palette(m)
-
-	# --- FLOATING "ЕЩЁ" DRAWER ---
 	_build_drawer(m)
-
-	# --- FLOATING HUD WHEN MENU IS HIDDEN ---
 	_build_floating_hud(m)
 
-	# Restore current visual states
 	_set_category(active_category)
 	_select_element(selected_elem, false)
+	_update_zoom_ui()
+	_update_undo_ui()
 	_apply_visibility_state()
 	_apply_safe_area()
+	call_deferred("_update_canvas_transform")
 
 func _build_drawer(m: Dictionary) -> void:
 	drawer_layer = Control.new()
@@ -464,7 +495,6 @@ func _build_drawer(m: Dictionary) -> void:
 	drawer_layer.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	safe_margin.add_child(drawer_layer)
 
-	# Transparent scrim catches taps outside the drawer
 	var scrim := ColorRect.new()
 	scrim.color = Color(0.0, 0.0, 0.0, 0.35)
 	scrim.set_anchors_preset(Control.PRESET_FULL_RECT)
@@ -481,36 +511,36 @@ func _build_drawer(m: Dictionary) -> void:
 	d_style.border_color = Color(0.30, 0.42, 0.60, 0.95)
 	d_style.set_border_width_all(2)
 	d_style.set_corner_radius_all(12)
-	d_style.content_margin_left = m["pad_x"] + 6
-	d_style.content_margin_right = m["pad_x"] + 6
-	d_style.content_margin_top = m["pad_y"] + 6
-	d_style.content_margin_bottom = m["pad_y"] + 6
+	d_style.content_margin_left = int(m["pad_x"]) + 6
+	d_style.content_margin_right = int(m["pad_x"]) + 6
+	d_style.content_margin_top = int(m["pad_y"]) + 6
+	d_style.content_margin_bottom = int(m["pad_y"]) + 6
 	drawer_panel.add_theme_stylebox_override("panel", d_style)
-	drawer_panel.custom_minimum_size = Vector2(m["drawer_w"], 0)
-	drawer_panel.position = Vector2(m["pad_x"], m["btn_h"] + m["bar_pad"] * 2 + 8)
+	drawer_panel.custom_minimum_size = Vector2(int(m["drawer_w"]), 0)
+	drawer_panel.position = Vector2(int(m["pad_x"]), int(m["btn_h"]) + int(m["bar_pad"]) * 2 + 8)
 	drawer_panel.mouse_filter = Control.MOUSE_FILTER_STOP
 	drawer_layer.add_child(drawer_panel)
 
 	var d_scroll := ScrollContainer.new()
 	d_scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
 	d_scroll.vertical_scroll_mode = ScrollContainer.SCROLL_MODE_AUTO
-	d_scroll.custom_minimum_size = Vector2(m["drawer_w"] - 24, 0)
+	d_scroll.custom_minimum_size = Vector2(int(m["drawer_w"]) - 24, 0)
 	drawer_panel.add_child(d_scroll)
 
 	var dv := VBoxContainer.new()
 	dv.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	dv.add_theme_constant_override("separation", m["sep"] + 2)
+	dv.add_theme_constant_override("separation", int(m["sep"]) + 2)
 	d_scroll.add_child(dv)
 
 	# Header
 	var hdr := HBoxContainer.new()
-	hdr.add_theme_constant_override("separation", m["sep"])
+	hdr.add_theme_constant_override("separation", int(m["sep"]))
 	dv.add_child(hdr)
 
 	var title := Label.new()
 	title.text = "PIXELBOOM — Меню"
 	title.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	title.add_theme_font_size_override("font_size", m["font_title"])
+	title.add_theme_font_size_override("font_size", int(m["font_title"]))
 	title.add_theme_color_override("font_color", Color(1.0, 0.72, 0.28))
 	hdr.add_child(title)
 
@@ -518,16 +548,16 @@ func _build_drawer(m: Dictionary) -> void:
 	btn_close.pressed.connect(func(): _set_drawer_open(false))
 	hdr.add_child(btn_close)
 
-	# Section: Time speed
+	# Time speed
 	dv.add_child(_make_section_label("Скорость времени", m))
 	var row_speed := HFlowContainer.new()
-	row_speed.add_theme_constant_override("h_separation", m["sep"])
-	row_speed.add_theme_constant_override("v_separation", m["sep"])
+	row_speed.add_theme_constant_override("h_separation", int(m["sep"]))
+	row_speed.add_theme_constant_override("v_separation", int(m["sep"]))
 	dv.add_child(row_speed)
 
 	for i in range(SPEED_STEPS.size()):
-		var sb := _make_toggle_btn(SPEED_LABELS[i], "", i == sim_speed_idx, m)
-		var idx := i
+		var idx: int = i
+		var sb := _make_toggle_btn(str(SPEED_LABELS[idx]), "", idx == sim_speed_idx, m)
 		sb.pressed.connect(func(): _set_speed_idx(idx))
 		row_speed.add_child(sb)
 		speed_buttons[idx] = sb
@@ -536,15 +566,15 @@ func _build_drawer(m: Dictionary) -> void:
 	btn_drawer_pause.pressed.connect(_toggle_pause)
 	row_speed.add_child(btn_drawer_pause)
 
-	var btn_step := _make_btn("Шаг", "Один шаг симуляции [.]", m)
+	var btn_step := _make_btn("Шаг", "Один шаг [.]", m)
 	btn_step.pressed.connect(_step_once)
 	row_speed.add_child(btn_step)
 
-	# Section: Physics & View
-	dv.add_child(_make_section_label("Физика и вид", m))
+	# Physics, drawing & zoom
+	dv.add_child(_make_section_label("Физика, рамка и камера", m))
 	var row_phys := HFlowContainer.new()
-	row_phys.add_theme_constant_override("h_separation", m["sep"])
-	row_phys.add_theme_constant_override("v_separation", m["sep"])
+	row_phys.add_theme_constant_override("h_separation", int(m["sep"]))
+	row_phys.add_theme_constant_override("v_separation", int(m["sep"]))
 	dv.add_child(row_phys)
 
 	btn_gravity = _make_toggle_btn("Гравитация", "Вкл/выкл гравитацию [G]", sim.get_gravity(), m)
@@ -555,30 +585,50 @@ func _build_drawer(m: Dictionary) -> void:
 	btn_heat.pressed.connect(_toggle_heat)
 	row_phys.add_child(btn_heat)
 
-	btn_replace = _make_toggle_btn("Замена", "Перезаписывать занятые клетки [R]", replace_mode, m)
+	btn_replace = _make_toggle_btn("Замена", "Перезаписывать клетки [R]", replace_mode, m)
 	btn_replace.pressed.connect(_toggle_replace)
 	row_phys.add_child(btn_replace)
 
-	# Section: Presets
+	btn_rect_fill = _make_toggle_btn("Рамка: залита" if rect_filled else "Рамка: полая", "Тип фигуры Рамка", rect_filled, m)
+	btn_rect_fill.pressed.connect(_toggle_rect_fill)
+	row_phys.add_child(btn_rect_fill)
+
+	btn_grid = _make_toggle_btn("Сетка в зуме", "Пиксельная сетка при зуме >= 3x", show_grid, m)
+	btn_grid.pressed.connect(_toggle_grid)
+	row_phys.add_child(btn_grid)
+
+	var btn_zreset := _make_btn("Зум 1x", "Сбросить приближение [0]", m)
+	btn_zreset.pressed.connect(func():
+		_reset_zoom()
+		_set_drawer_open(false)
+	)
+	row_phys.add_child(btn_zreset)
+
+	# Presets
 	dv.add_child(_make_section_label("Сцены", m))
 	var row_presets := HFlowContainer.new()
-	row_presets.add_theme_constant_override("h_separation", m["sep"])
-	row_presets.add_theme_constant_override("v_separation", m["sep"])
+	row_presets.add_theme_constant_override("h_separation", int(m["sep"]))
+	row_presets.add_theme_constant_override("v_separation", int(m["sep"]))
 	dv.add_child(row_presets)
 
 	for p in [
+		["Салют", "fireworks", "Батарея, цветные ракеты и финал TNT [6]"],
 		["Чайник", "kettle", "Металлический чайник на углях — кипение и пар! [5]"],
-		["Бункер", "bunker", "Стальной бункер с порохом, C4, нитро и фитилём [1]"],
-		["Лаб", "lab", "Кислота в стекле, нефть на воде, термит, клон [2]"],
+		["Бункер", "bunker", "Бункер с порохом, C4, нитро и фитилём [1]"],
+		["Погода", "weather", "Грозовые тучи, дождь, молния в TNT, ртуть [7]"],
+		["Азот", "cryo", "Жидкий азот -196°C, лава и опреснитель рассола [8]"],
+		["Лаб", "lab", "Кислота в стекле, нефть, термит, клон [2]"],
 		["Вулкан", "volcano", "Вулкан с лавой, озером и льдом [3]"],
 		["Схема", "circuit", "Металлический провод и цепная детонация [4]"],
 		["Очистить", "clear", "Очистить поле [C]"],
 	]:
-		var b := _make_btn(p[0], p[2], m)
-		var preset_id: String = p[1]
-		var preset_lbl: String = p[0]
-		if preset_id == "kettle":
-			_apply_accent_btn_style(b, Color(0.18, 0.30, 0.44), Color(0.45, 0.78, 1.0), m)
+		var preset_id: String = str(p[1])
+		var preset_lbl: String = str(p[0])
+		var b := _make_btn(preset_lbl, str(p[2]), m)
+		if preset_id == "fireworks":
+			_apply_accent_btn_style(b, Color(0.36, 0.14, 0.30), Color(0.92, 0.42, 0.72), m)
+		elif preset_id == "kettle" or preset_id == "cryo":
+			_apply_accent_btn_style(b, Color(0.14, 0.28, 0.44), Color(0.42, 0.78, 1.0), m)
 		elif preset_id == "clear":
 			_apply_accent_btn_style(b, Color(0.32, 0.14, 0.16), Color(0.75, 0.35, 0.38), m)
 		b.pressed.connect(func():
@@ -587,14 +637,22 @@ func _build_drawer(m: Dictionary) -> void:
 		)
 		row_presets.add_child(b)
 
-	# Section: Snapshots + UI Scale + Fullscreen
-	dv.add_child(_make_section_label("Снимок и размер интерфейса", m))
+	# Undo/Redo + Snapshot + UI scale
+	dv.add_child(_make_section_label("История, снимок и размер UI", m))
 	var row_misc := HFlowContainer.new()
-	row_misc.add_theme_constant_override("h_separation", m["sep"])
-	row_misc.add_theme_constant_override("v_separation", m["sep"])
+	row_misc.add_theme_constant_override("h_separation", int(m["sep"]))
+	row_misc.add_theme_constant_override("v_separation", int(m["sep"]))
 	dv.add_child(row_misc)
 
-	var btn_save := _make_btn("Сохранить", "Сохранить снимок [F5]", m)
+	btn_drawer_undo = _make_btn("Назад", "Отменить [Ctrl+Z]", m)
+	btn_drawer_undo.pressed.connect(_do_undo)
+	row_misc.add_child(btn_drawer_undo)
+
+	btn_drawer_redo = _make_btn("Повтор", "Вернуть [Ctrl+Y]", m)
+	btn_drawer_redo.pressed.connect(_do_redo)
+	row_misc.add_child(btn_drawer_redo)
+
+	var btn_save := _make_btn("Снимок", "Сохранить снимок [F5]", m)
 	btn_save.pressed.connect(_save_snap)
 	row_misc.add_child(btn_save)
 
@@ -603,8 +661,8 @@ func _build_drawer(m: Dictionary) -> void:
 	row_misc.add_child(btn_load)
 
 	for i in range(UI_SCALE_LABELS.size()):
-		var ub := _make_toggle_btn("UI: %s" % UI_SCALE_LABELS[i], "Размер кнопок и текста", i == ui_scale_mode, m)
-		var mode := i
+		var mode: int = i
+		var ub := _make_toggle_btn("UI: %s" % str(UI_SCALE_LABELS[mode]), "Размер кнопок и текста", mode == ui_scale_mode, m)
 		ub.pressed.connect(func(): _set_ui_scale_mode(mode))
 		row_misc.add_child(ub)
 		scale_buttons[mode] = ub
@@ -624,18 +682,17 @@ func _build_floating_hud(m: Dictionary) -> void:
 
 	var fm := MarginContainer.new()
 	fm.set_anchors_preset(Control.PRESET_TOP_WIDE)
-	fm.add_theme_constant_override("margin_left", m["float_pad"])
-	fm.add_theme_constant_override("margin_right", m["float_pad"])
-	fm.add_theme_constant_override("margin_top", m["float_pad"])
+	fm.add_theme_constant_override("margin_left", int(m["float_pad"]))
+	fm.add_theme_constant_override("margin_right", int(m["float_pad"]))
+	fm.add_theme_constant_override("margin_top", int(m["float_pad"]))
 	fm.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	floating_hud.add_child(fm)
 
 	var frow := HBoxContainer.new()
-	frow.add_theme_constant_override("separation", m["sep"])
+	frow.add_theme_constant_override("separation", int(m["sep"]))
 	frow.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	fm.add_child(frow)
 
-	# Top-left: Show menu pill
 	var btn_show := _make_btn("Меню", "Показать интерфейс [H]", m)
 	btn_show.modulate.a = 0.92
 	_apply_accent_btn_style(btn_show, Color(0.10, 0.14, 0.22, 0.92), Color(0.45, 0.68, 0.96), m)
@@ -647,7 +704,6 @@ func _build_floating_hud(m: Dictionary) -> void:
 	f_spacer.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	frow.add_child(f_spacer)
 
-	# Top-right compact pill: live status/temp + speed + pause
 	var stat_pill := PanelContainer.new()
 	var sp := StyleBoxFlat.new()
 	sp.bg_color = Color(0.06, 0.08, 0.12, 0.78)
@@ -663,12 +719,18 @@ func _build_floating_hud(m: Dictionary) -> void:
 	frow.add_child(stat_pill)
 
 	floating_lbl_status = Label.new()
-	floating_lbl_status.add_theme_font_size_override("font_size", m["font_sm"])
+	floating_lbl_status.add_theme_font_size_override("font_size", int(m["font_sm"]))
 	floating_lbl_status.add_theme_color_override("font_color", Color(0.90, 0.94, 1.0))
 	floating_lbl_status.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
 	stat_pill.add_child(floating_lbl_status)
 
-	floating_btn_speed = _make_toggle_btn(SPEED_LABELS[sim_speed_idx], "Скорость времени", sim_speed_idx != 3, m)
+	floating_btn_zoom = _make_btn("%.1fx" % cam_zoom, "Сбросить зум [0]", m)
+	floating_btn_zoom.modulate.a = 0.88
+	_apply_accent_btn_style(floating_btn_zoom, Color(0.28, 0.36, 0.16), Color(0.72, 0.90, 0.38), m)
+	floating_btn_zoom.pressed.connect(_reset_zoom)
+	frow.add_child(floating_btn_zoom)
+
+	floating_btn_speed = _make_toggle_btn(str(SPEED_LABELS[sim_speed_idx]), "Скорость времени", sim_speed_idx != 3, m)
 	floating_btn_speed.modulate.a = 0.88
 	floating_btn_speed.pressed.connect(_cycle_speed)
 	frow.add_child(floating_btn_speed)
@@ -685,13 +747,13 @@ func _apply_safe_area() -> void:
 	var right := 0
 	var top := 0
 	var bottom := 0
-	var vp_size := get_viewport_rect().size
+	var vp_size: Vector2 = get_viewport_rect().size
 	if is_android:
-		var sa := DisplayServer.get_display_safe_area()
-		var ws := DisplayServer.window_get_size()
+		var sa: Rect2i = DisplayServer.get_display_safe_area()
+		var ws: Vector2i = DisplayServer.window_get_size()
 		if ws.x > 0 and ws.y > 0 and sa.size.x > 0 and sa.size.y > 0:
-			var sx := vp_size.x / float(ws.x)
-			var sy := vp_size.y / float(ws.y)
+			var sx: float = vp_size.x / float(ws.x)
+			var sy: float = vp_size.y / float(ws.y)
 			left = int(maxf(0.0, sa.position.x * sx))
 			top = int(maxf(0.0, sa.position.y * sy))
 			right = int(maxf(0.0, (ws.x - (sa.position.x + sa.size.x)) * sx))
@@ -702,12 +764,15 @@ func _apply_safe_area() -> void:
 	safe_margin.add_theme_constant_override("margin_bottom", bottom)
 
 	if drawer_panel != null:
-		var avail_w := maxf(320.0, vp_size.x - left - right - 24.0)
-		var avail_h := maxf(240.0, vp_size.y - top - bottom - (_m()["btn_h"] + 32.0))
-		drawer_panel.size.x = minf(float(_m()["drawer_w"]), avail_w)
+		var m: Dictionary = _m()
+		var avail_w: float = maxf(320.0, vp_size.x - left - right - 24.0)
+		var avail_h: float = maxf(240.0, vp_size.y - top - bottom - (float(m["btn_h"]) + 36.0))
+		var target_w: float = minf(float(m["drawer_w"]), avail_w)
+		drawer_panel.custom_minimum_size = Vector2(target_w, 0)
+		drawer_panel.size.x = target_w
 		var d_scroll := drawer_panel.get_child(0) as ScrollContainer
 		if d_scroll != null:
-			d_scroll.custom_minimum_size = Vector2(drawer_panel.size.x - 32.0, minf(420.0, avail_h))
+			d_scroll.custom_minimum_size = Vector2(target_w - 32.0, minf(470.0, avail_h))
 
 func _apply_visibility_state() -> void:
 	top_panel.visible = not menu_hidden
@@ -717,7 +782,7 @@ func _apply_visibility_state() -> void:
 	floating_hud.visible = menu_hidden
 	drawer_layer.visible = drawer_open and not menu_hidden
 	_apply_simple_btn_style(btn_drawer_toggle, drawer_open, _m())
-	cursor_overlay.queue_redraw()
+	call_deferred("_update_canvas_transform")
 
 func _toggle_menu_hidden() -> void:
 	_set_menu_hidden(not menu_hidden)
@@ -739,21 +804,23 @@ func _toggle_drawer() -> void:
 
 func _set_drawer_open(open: bool) -> void:
 	drawer_open = open
+	if open:
+		_update_undo_ui()
 	_apply_visibility_state()
 
 func _set_ui_scale_mode(mode: int) -> void:
 	ui_scale_mode = clampi(mode, 0, 2)
 	_save_settings()
 	_rebuild_ui()
-	_show_toast("Размер интерфейса: %s" % UI_SCALE_LABELS[ui_scale_mode])
+	_show_toast("Размер интерфейса: %s" % str(UI_SCALE_LABELS[ui_scale_mode]))
 
 func _cycle_speed() -> void:
 	_set_speed_idx((sim_speed_idx + 1) % SPEED_STEPS.size())
 
 func _set_speed_idx(idx: int) -> void:
 	sim_speed_idx = clampi(idx, 0, SPEED_STEPS.size() - 1)
-	var lbl: String = SPEED_LABELS[sim_speed_idx]
-	var m := _m()
+	var lbl: String = str(SPEED_LABELS[sim_speed_idx])
+	var m: Dictionary = _m()
 	btn_speed.text = lbl
 	_apply_simple_btn_style(btn_speed, sim_speed_idx != 3, m)
 	floating_btn_speed.text = lbl
@@ -767,19 +834,140 @@ func _set_speed_idx(idx: int) -> void:
 	else:
 		_show_toast("Обычная скорость: 1x")
 
+# --- CAMERA ZOOM & PAN ---
+func _get_base_fit_scale() -> float:
+	if canvas_holder == null:
+		return 1.0
+	var sz: Vector2 = canvas_holder.size
+	if sz.x <= 0.0 or sz.y <= 0.0:
+		return 1.0
+	return minf(sz.x / float(SIM_WIDTH), sz.y / float(SIM_HEIGHT))
+
+func _clamp_camera() -> void:
+	cam_zoom = clampf(cam_zoom, MIN_ZOOM, MAX_ZOOM)
+	if cam_zoom <= 1.001:
+		cam_zoom = 1.0
+		cam_center = Vector2(SIM_WIDTH * 0.5, SIM_HEIGHT * 0.5)
+		return
+	var sz: Vector2 = canvas_holder.size if canvas_holder != null else Vector2(SIM_WIDTH, SIM_HEIGHT)
+	var px_scale: float = _get_base_fit_scale() * cam_zoom
+	if px_scale <= 0.0:
+		return
+	var half_vis_w: float = (sz.x * 0.5) / px_scale
+	var half_vis_h: float = (sz.y * 0.5) / px_scale
+	if half_vis_w >= SIM_WIDTH * 0.5:
+		cam_center.x = SIM_WIDTH * 0.5
+	else:
+		cam_center.x = clampf(cam_center.x, half_vis_w, float(SIM_WIDTH) - half_vis_w)
+	if half_vis_h >= SIM_HEIGHT * 0.5:
+		cam_center.y = SIM_HEIGHT * 0.5
+	else:
+		cam_center.y = clampf(cam_center.y, half_vis_h, float(SIM_HEIGHT) - half_vis_h)
+
+func _get_image_rect() -> Rect2:
+	if canvas_holder == null:
+		return Rect2(0, 0, SIM_WIDTH, SIM_HEIGHT)
+	var sz: Vector2 = canvas_holder.size
+	if sz.x <= 0.0 or sz.y <= 0.0:
+		return Rect2(0, 0, SIM_WIDTH, SIM_HEIGHT)
+	var s: float = _get_base_fit_scale() * cam_zoom
+	var draw_size := Vector2(SIM_WIDTH * s, SIM_HEIGHT * s)
+	var screen_origin: Vector2 = sz * 0.5 - cam_center * s
+	return Rect2(screen_origin, draw_size)
+
+func _update_canvas_transform() -> void:
+	if canvas_holder == null or canvas_rect == null:
+		return
+	_clamp_camera()
+	var rect: Rect2 = _get_image_rect()
+	canvas_rect.position = rect.position
+	canvas_rect.size = rect.size
+	_update_zoom_ui()
+	cursor_overlay.queue_redraw()
+
+func _zoom_around_screen_point(target_zoom: float, holder_pos: Vector2) -> void:
+	var old_s: float = _get_base_fit_scale() * cam_zoom
+	if old_s <= 0.0:
+		return
+	var sz: Vector2 = canvas_holder.size
+	var world_pt: Vector2 = cam_center + (holder_pos - sz * 0.5) / old_s
+	cam_zoom = clampf(target_zoom, MIN_ZOOM, MAX_ZOOM)
+	var new_s: float = _get_base_fit_scale() * cam_zoom
+	if new_s > 0.0:
+		cam_center = world_pt - (holder_pos - sz * 0.5) / new_s
+	_update_canvas_transform()
+
+func _reset_zoom() -> void:
+	cam_zoom = 1.0
+	cam_center = Vector2(SIM_WIDTH * 0.5, SIM_HEIGHT * 0.5)
+	_update_canvas_transform()
+	_show_toast("Зум сброшен: 1x")
+
+func _update_zoom_ui() -> void:
+	var zoomed: bool = cam_zoom > 1.05
+	var txt: String = "%.1fx" % cam_zoom
+	if btn_zoom_reset != null:
+		btn_zoom_reset.visible = zoomed
+		btn_zoom_reset.text = txt
+	if floating_btn_zoom != null:
+		floating_btn_zoom.visible = zoomed
+		floating_btn_zoom.text = txt
+
+func _screen_to_grid(holder_pos: Vector2) -> Vector2i:
+	var rect: Rect2 = _get_image_rect()
+	if rect.size.x <= 0.0 or rect.size.y <= 0.0:
+		return Vector2i(-1, -1)
+	var gx: int = int(floor((holder_pos.x - rect.position.x) / rect.size.x * SIM_WIDTH))
+	var gy: int = int(floor((holder_pos.y - rect.position.y) / rect.size.y * SIM_HEIGHT))
+	if gx < 0 or gy < 0 or gx >= SIM_WIDTH or gy >= SIM_HEIGHT:
+		return Vector2i(-1, -1)
+	return Vector2i(gx, gy)
+
+# --- UNDO / REDO ---
+func _record_undo() -> void:
+	sim.push_undo()
+	_update_undo_ui()
+
+func _do_undo() -> void:
+	if sim.undo():
+		_refresh_canvas()
+		_show_toast("Отменено")
+	else:
+		_show_toast("Нечего отменять")
+	_update_undo_ui()
+
+func _do_redo() -> void:
+	if sim.redo():
+		_refresh_canvas()
+		_show_toast("Возвращено")
+	else:
+		_show_toast("Нечего возвращать")
+	_update_undo_ui()
+
+func _update_undo_ui() -> void:
+	var cu: bool = sim.can_undo()
+	var cr: bool = sim.can_redo()
+	if btn_undo != null:
+		btn_undo.modulate.a = 1.0 if cu else 0.48
+	if btn_drawer_undo != null:
+		btn_drawer_undo.modulate.a = 1.0 if cu else 0.48
+	if btn_drawer_redo != null:
+		btn_drawer_redo.modulate.a = 1.0 if cr else 0.48
+
 func _build_palette(m: Dictionary) -> void:
-	for cat_name in CATEGORY_ORDER:
+	for cat_raw in CATEGORY_ORDER:
+		var cat_name: String = str(cat_raw)
 		for item in elements:
 			if bool(item.get("visible", true)) and str(item["category"]) == cat_name:
-				var eid := int(item["id"])
+				var eid: int = int(item["id"])
 				var col := Color8(int(item["r"]), int(item["g"]), int(item["b"]))
 				var btn := Button.new()
 				btn.text = str(item["name"])
 				btn.tooltip_text = "%s — %s" % [str(item["name"]), str(item["desc"])]
 				btn.focus_mode = Control.FOCUS_NONE
 				btn.mouse_filter = Control.MOUSE_FILTER_PASS
-				btn.custom_minimum_size = Vector2(m["chip_w"], m["chip_h"])
-				btn.add_theme_font_size_override("font_size", m["font"])
+				btn.custom_minimum_size = Vector2(int(m["chip_w"]), int(m["chip_h"]))
+				btn.add_theme_font_size_override("font_size", int(m["font"]))
 				btn.add_theme_color_override("font_color", Color(0.96, 0.97, 1.0))
 				btn.add_theme_color_override("font_hover_color", Color(1.0, 1.0, 1.0))
 				btn.set_meta("swatch_color", col)
@@ -791,9 +979,9 @@ func _build_palette(m: Dictionary) -> void:
 
 func _set_category(cat: String) -> void:
 	active_category = cat
-	var m := _m()
+	var m: Dictionary = _m()
 	for k in category_buttons.keys():
-		_apply_simple_btn_style(category_buttons[k], k == cat, m)
+		_apply_simple_btn_style(category_buttons[k], str(k) == cat, m)
 	for eid in elem_buttons.keys():
 		var b: Button = elem_buttons[eid]
 		b.visible = (cat == "Все" or str(elem_categories[eid]) == cat)
@@ -812,7 +1000,7 @@ func _make_swatch_style(bg: Color, border: Color, border_w: int, m: Dictionary) 
 	var sb := StyleBoxFlat.new()
 	sb.bg_color = bg
 	sb.border_color = border
-	sb.border_width_left = m["chip_border"]
+	sb.border_width_left = int(m["chip_border"])
 	sb.border_width_right = border_w
 	sb.border_width_top = border_w
 	sb.border_width_bottom = border_w
@@ -824,36 +1012,36 @@ func _make_swatch_style(bg: Color, border: Color, border_w: int, m: Dictionary) 
 	return sb
 
 func _style_slider(slider: HSlider, m: Dictionary) -> void:
+	var tr: int = int(m["track"])
 	var track := StyleBoxFlat.new()
 	track.bg_color = Color(0.18, 0.22, 0.30)
-	track.set_corner_radius_all(m["track"])
-	track.content_margin_top = m["track"] * 0.5
-	track.content_margin_bottom = m["track"] * 0.5
+	track.set_corner_radius_all(tr)
+	track.content_margin_top = float(tr) * 0.5
+	track.content_margin_bottom = float(tr) * 0.5
 	slider.add_theme_stylebox_override("slider", track)
 
 	var fill := StyleBoxFlat.new()
 	fill.bg_color = Color(0.42, 0.70, 1.0)
-	fill.set_corner_radius_all(m["track"])
+	fill.set_corner_radius_all(tr)
 	slider.add_theme_stylebox_override("grabber_area", fill)
 	slider.add_theme_stylebox_override("grabber_area_highlight", fill)
 
-	var gsz: int = m["grabber"]
+	var gsz: int = int(m["grabber"])
 	var thumb_tex := _make_round_thumb_texture(gsz, Color(0.95, 0.97, 1.0), Color(0.28, 0.54, 0.90))
 	slider.add_theme_icon_override("grabber", thumb_tex)
 	slider.add_theme_icon_override("grabber_highlight", thumb_tex)
 
 func _make_round_thumb_texture(size: int, inner: Color, ring: Color) -> ImageTexture:
 	var img := Image.create(size, size, false, Image.FORMAT_RGBA8)
-	var half := (size - 1) * 0.5
-	var r := half
+	var half: float = float(size - 1) * 0.5
 	for y in range(size):
 		for x in range(size):
-			var dx := x - half
-			var dy := y - half
-			var dist := sqrt(dx * dx + dy * dy)
-			if dist > r:
+			var dx: float = float(x) - half
+			var dy: float = float(y) - half
+			var dist: float = sqrt(dx * dx + dy * dy)
+			if dist > half:
 				img.set_pixel(x, y, Color(0, 0, 0, 0))
-			elif dist > r - 2.5:
+			elif dist > half - 2.5:
 				img.set_pixel(x, y, ring)
 			else:
 				img.set_pixel(x, y, inner)
@@ -870,7 +1058,7 @@ func _make_panel_style(bg: Color, border: Color, top_w: int, bot_w: int) -> Styl
 func _make_section_label(text: String, m: Dictionary) -> Label:
 	var l := Label.new()
 	l.text = text
-	l.add_theme_font_size_override("font_size", m["font_sm"])
+	l.add_theme_font_size_override("font_size", int(m["font_sm"]))
 	l.add_theme_color_override("font_color", Color(0.64, 0.76, 0.92))
 	return l
 
@@ -880,8 +1068,8 @@ func _make_btn(label: String, tip: String, m: Dictionary, in_scroll: bool = fals
 	b.tooltip_text = tip
 	b.focus_mode = Control.FOCUS_NONE
 	b.mouse_filter = Control.MOUSE_FILTER_PASS if in_scroll else Control.MOUSE_FILTER_STOP
-	b.custom_minimum_size = Vector2(0, m["btn_h"])
-	b.add_theme_font_size_override("font_size", m["font"])
+	b.custom_minimum_size = Vector2(0, int(m["btn_h"]))
+	b.add_theme_font_size_override("font_size", int(m["font"]))
 	_apply_simple_btn_style(b, false, m)
 	return b
 
@@ -902,8 +1090,8 @@ func _apply_accent_btn_style(b: Button, bg: Color, border: Color, m: Dictionary)
 	sb.border_color = border
 	sb.set_border_width_all(1)
 	sb.set_corner_radius_all(8)
-	sb.content_margin_left = m["btn_pad_x"]
-	sb.content_margin_right = m["btn_pad_x"]
+	sb.content_margin_left = int(m["btn_pad_x"])
+	sb.content_margin_right = int(m["btn_pad_x"])
 	sb.content_margin_top = 5
 	sb.content_margin_bottom = 5
 	var hov := sb.duplicate() as StyleBoxFlat
@@ -915,18 +1103,18 @@ func _apply_accent_btn_style(b: Button, bg: Color, border: Color, m: Dictionary)
 
 func _make_vsep(m: Dictionary) -> VSeparator:
 	var s := VSeparator.new()
-	s.custom_minimum_size = Vector2(2, int(m["btn_h"] * 0.65))
+	s.custom_minimum_size = Vector2(2, int(float(m["btn_h"]) * 0.65))
 	return s
 
 func _select_element(eid: int, switch_to_draw: bool = true) -> void:
 	selected_elem = eid
-	if switch_to_draw and tool_mode != ToolMode.DRAW:
+	if switch_to_draw and tool_mode in [ToolMode.ERASE, ToolMode.IGNITE, ToolMode.EXPLODE, ToolMode.PICK, ToolMode.PAN]:
 		_set_tool(ToolMode.DRAW)
-	var m := _m()
+	var m: Dictionary = _m()
 	for id in elem_buttons.keys():
 		var b: Button = elem_buttons[id]
 		var col: Color = b.get_meta("swatch_color")
-		_style_elem_button(b, col, id == eid, m)
+		_style_elem_button(b, col, int(id) == eid, m)
 	if elem_by_id.has(eid):
 		var info: Dictionary = elem_by_id[eid]
 		lbl_selected.text = "%s — %s" % [str(info["name"]), str(info["desc"])]
@@ -934,18 +1122,25 @@ func _select_element(eid: int, switch_to_draw: bool = true) -> void:
 
 func _set_tool(mode: int) -> void:
 	tool_mode = mode
-	var m := _m()
-	_apply_simple_btn_style(btn_tool_draw, mode == ToolMode.DRAW, m)
-	_apply_simple_btn_style(btn_tool_erase, mode == ToolMode.ERASE, m)
-	_apply_simple_btn_style(btn_tool_ignite, mode == ToolMode.IGNITE, m)
-	_apply_simple_btn_style(btn_tool_explode, mode == ToolMode.EXPLODE, m)
-	_apply_simple_btn_style(btn_tool_pick, mode == ToolMode.PICK, m)
+	shape_dragging = false
+	touch_shape_id = -1
+	var m: Dictionary = _m()
+	for tm in tool_buttons.keys():
+		_apply_simple_btn_style(tool_buttons[tm], int(tm) == mode, m)
+	if mode == ToolMode.LINE:
+		_show_toast("Линия: проведи от точки А до Б")
+	elif mode == ToolMode.RECT:
+		_show_toast("Рамка (%s): растяни угол до угла" % ("залитая" if rect_filled else "полая"))
+	elif mode == ToolMode.FILL:
+		_show_toast("Заливка: нажми внутри замкнутой области")
+	elif mode == ToolMode.PAN:
+		_show_toast("Обзор: двигай экран пальцем (щипок — зум)")
 	cursor_overlay.queue_redraw()
 
 func _toggle_pause() -> void:
 	paused = not paused
-	var lbl := "Пуск" if paused else "Пауза"
-	var m := _m()
+	var lbl: String = "Пуск" if paused else "Пауза"
+	var m: Dictionary = _m()
 	btn_pause.text = lbl
 	_apply_simple_btn_style(btn_pause, paused, m)
 	btn_drawer_pause.text = lbl
@@ -976,21 +1171,42 @@ func _toggle_replace() -> void:
 	_apply_simple_btn_style(btn_replace, replace_mode, _m())
 	_show_toast("Замена ВКЛ" if replace_mode else "Замена ВЫКЛ")
 
+func _toggle_rect_fill() -> void:
+	rect_filled = not rect_filled
+	btn_rect_fill.text = "Рамка: залита" if rect_filled else "Рамка: полая"
+	_apply_simple_btn_style(btn_rect_fill, rect_filled, _m())
+	_show_toast(btn_rect_fill.text)
+
+func _toggle_grid() -> void:
+	show_grid = not show_grid
+	_save_settings()
+	_apply_simple_btn_style(btn_grid, show_grid, _m())
+	cursor_overlay.queue_redraw()
+	_show_toast("Сетка при зуме ВКЛ" if show_grid else "Сетка при зуме ВЫКЛ")
+
 func _toggle_shape() -> void:
 	brush_shape = 1 - brush_shape
 	btn_shape.text = "●" if brush_shape == 0 else "■"
 	cursor_overlay.queue_redraw()
 
 func _load_preset(preset_id: String, label: String) -> void:
+	_record_undo()
 	if preset_id == "clear":
 		sim.clear()
 		_show_toast("Поле очищено")
 	else:
 		sim.load_preset(preset_id)
-		if preset_id == "kettle":
-			_show_toast("Чайник: жар идёт через металл, вода кипит и пускает пар!")
-		else:
-			_show_toast("Сцена: %s" % label)
+		match preset_id:
+			"kettle":
+				_show_toast("Чайник: жар идёт через металл, вода кипит и пускает пар!")
+			"fireworks":
+				_show_toast("Салют: батарея запускает цветные ракеты и TNT!")
+			"weather":
+				_show_toast("Погода: дождь, молния в TNT и бассейн ртути!")
+			"cryo":
+				_show_toast("Азот -196°C над лавой + опреснитель рассола справа!")
+			_:
+				_show_toast("Сцена: %s" % label)
 	_refresh_canvas()
 
 func _save_snap() -> void:
@@ -999,37 +1215,17 @@ func _save_snap() -> void:
 
 func _load_snap() -> void:
 	if sim.load_snapshot():
+		_update_undo_ui()
 		_show_toast("Снимок восстановлен")
 		_refresh_canvas()
 	else:
-		_show_toast("Сначала нажми «Сохранить»")
+		_show_toast("Сначала нажми «Снимок»")
 
 func _show_toast(msg: String) -> void:
 	toast_text_cache = msg
 	lbl_toast.text = msg
 	lbl_toast.modulate.a = 1.0
 	toast_timer = 2.8
-
-func _get_image_rect() -> Rect2:
-	var size := canvas_rect.size
-	if size.x <= 0 or size.y <= 0:
-		return Rect2(0, 0, SIM_WIDTH, SIM_HEIGHT)
-	var scale_x := size.x / float(SIM_WIDTH)
-	var scale_y := size.y / float(SIM_HEIGHT)
-	var s := minf(scale_x, scale_y)
-	var draw_size := Vector2(SIM_WIDTH * s, SIM_HEIGHT * s)
-	var offset := (size - draw_size) * 0.5
-	return Rect2(offset, draw_size)
-
-func _screen_to_grid(local_pos: Vector2) -> Vector2i:
-	var rect := _get_image_rect()
-	if rect.size.x <= 0 or rect.size.y <= 0:
-		return Vector2i(-1, -1)
-	var gx := int(floor((local_pos.x - rect.position.x) / rect.size.x * SIM_WIDTH))
-	var gy := int(floor((local_pos.y - rect.position.y) / rect.size.y * SIM_HEIGHT))
-	if gx < 0 or gy < 0 or gx >= SIM_WIDTH or gy >= SIM_HEIGHT:
-		return Vector2i(-1, -1)
-	return Vector2i(gx, gy)
 
 func _apply_tool_at(gp: Vector2i, prev: Vector2i, is_erase_override: bool) -> void:
 	if gp.x < 0:
@@ -1047,11 +1243,15 @@ func _apply_tool_at(gp: Vector2i, prev: Vector2i, is_erase_override: bool) -> vo
 			_trigger_haptic(35)
 		ToolMode.IGNITE:
 			sim.ignite(gp.x, gp.y, maxi(2, brush_radius))
+		ToolMode.FILL:
+			var count: int = sim.flood_fill(gp.x, gp.y, selected_elem)
+			if count > 0:
+				_show_toast("Залито клеток: %d" % count)
 		ToolMode.PICK:
 			var id: int = sim.get_element_at(gp.x, gp.y)
 			if id >= 0 and elem_by_id.has(id):
 				_select_element(id)
-				var tmp := int(round(sim.get_temp_at(gp.x, gp.y)))
+				var tmp: int = int(round(sim.get_temp_at(gp.x, gp.y)))
 				_show_toast("Выбран: %s (%d°C)" % [str(elem_by_id[id]["name"]), tmp])
 		_:
 			if prev.x >= 0:
@@ -1059,36 +1259,62 @@ func _apply_tool_at(gp: Vector2i, prev: Vector2i, is_erase_override: bool) -> vo
 			else:
 				sim.draw_brush(gp.x, gp.y, brush_radius, brush_shape, selected_elem, replace_mode)
 
+func _commit_shape(start: Vector2i, end: Vector2i) -> void:
+	if start.x < 0 or end.x < 0:
+		return
+	_record_undo()
+	if tool_mode == ToolMode.LINE:
+		sim.draw_line(start.x, start.y, end.x, end.y, brush_radius, brush_shape, selected_elem, replace_mode)
+	elif tool_mode == ToolMode.RECT:
+		var thickness: int = maxi(1, brush_radius / 2 + 1)
+		sim.draw_rect(start.x, start.y, end.x, end.y, thickness, rect_filled, selected_elem, replace_mode)
+	_refresh_canvas()
+
 func _trigger_haptic(ms: int) -> void:
 	if not is_android:
 		return
-	var now := Time.get_ticks_msec()
+	var now: int = Time.get_ticks_msec()
 	if now - last_haptic_ms > 90:
 		last_haptic_ms = now
 		Input.vibrate_handheld(ms)
 
 func _input(event: InputEvent) -> void:
 	if event is InputEventKey and event.pressed and not event.echo:
+		var ctrl: bool = Input.is_key_pressed(KEY_CTRL)
+		if ctrl and event.keycode == KEY_Z:
+			_do_undo()
+			return
+		if ctrl and event.keycode == KEY_Y:
+			_do_redo()
+			return
 		match event.keycode:
 			KEY_SPACE: _toggle_pause()
 			KEY_PERIOD: _step_once()
 			KEY_S: _cycle_speed()
 			KEY_H: _toggle_menu_hidden()
 			KEY_TAB: _toggle_palette_hidden()
+			KEY_0: _reset_zoom()
 			KEY_G: _toggle_gravity()
 			KEY_T: _toggle_heat()
 			KEY_R: _toggle_replace()
 			KEY_B: _toggle_shape()
 			KEY_D: _set_tool(ToolMode.DRAW)
+			KEY_L: _set_tool(ToolMode.LINE)
+			KEY_K: _set_tool(ToolMode.RECT)
+			KEY_F: _set_tool(ToolMode.FILL)
 			KEY_E: _set_tool(ToolMode.IGNITE)
 			KEY_X: _set_tool(ToolMode.EXPLODE)
 			KEY_Q: _pick_hovered()
+			KEY_V: _set_tool(ToolMode.PAN)
 			KEY_C: _load_preset("clear", "Очистить")
 			KEY_1: _load_preset("bunker", "Бункер")
 			KEY_2: _load_preset("lab", "Лаб")
 			KEY_3: _load_preset("volcano", "Вулкан")
 			KEY_4: _load_preset("circuit", "Схема")
 			KEY_5: _load_preset("kettle", "Чайник")
+			KEY_6: _load_preset("fireworks", "Салют")
+			KEY_7: _load_preset("weather", "Погода")
+			KEY_8: _load_preset("cryo", "Азот")
 			KEY_F5: _save_snap()
 			KEY_F9: _load_snap()
 			KEY_BRACKETLEFT: slider_brush.value = maxf(0.0, slider_brush.value - 1.0)
@@ -1098,83 +1324,196 @@ func _on_canvas_gui_input(event: InputEvent) -> void:
 	if drawer_open:
 		return
 
-	# Multi-touch support for Android!
+	# --- ANDROID MULTI-TOUCH + PINCH-TO-ZOOM & TWO-FINGER PAN ---
 	if event is InputEventScreenTouch:
-		var local: Vector2 = event.position
-		var gp := _screen_to_grid(local)
+		var tid: int = event.index
+		var pos: Vector2 = event.position
 		if event.pressed:
-			touch_last_pos[event.index] = gp
-			hover_grid_pos = gp
-			inspect_grid_pos = gp
+			active_touches[tid] = pos
 			mouse_in_canvas = false
-			_apply_tool_at(gp, Vector2i(-1, -1), false)
+			if active_touches.size() >= 2:
+				# Enter pinch-zoom/pan mode cleanly!
+				pinch_active = true
+				shape_dragging = false
+				touch_shape_id = -1
+				touch_pan_id = -1
+				touch_last_grid.clear()
+				var keys: Array = active_touches.keys()
+				var p0: Vector2 = active_touches[keys[0]]
+				var p1: Vector2 = active_touches[keys[1]]
+				pinch_prev_dist = p0.distance_to(p1)
+				pinch_prev_mid = (p0 + p1) * 0.5
+				cursor_overlay.queue_redraw()
+			elif not pinch_active:
+				if tool_mode == ToolMode.PAN:
+					touch_pan_id = tid
+					touch_pan_last = pos
+				elif tool_mode == ToolMode.LINE or tool_mode == ToolMode.RECT:
+					var gp_s := _screen_to_grid(pos)
+					if gp_s.x >= 0:
+						touch_shape_id = tid
+						shape_dragging = true
+						shape_start = gp_s
+						shape_end = gp_s
+						hover_grid_pos = gp_s
+						inspect_grid_pos = gp_s
+						cursor_overlay.queue_redraw()
+				else:
+					var gp := _screen_to_grid(pos)
+					hover_grid_pos = gp
+					inspect_grid_pos = gp
+					if gp.x >= 0:
+						if tool_mode != ToolMode.PICK:
+							_record_undo()
+						touch_last_grid[tid] = gp
+						_apply_tool_at(gp, Vector2i(-1, -1), false)
 		else:
-			touch_last_pos.erase(event.index)
+			if shape_dragging and tid == touch_shape_id and not pinch_active:
+				_commit_shape(shape_start, shape_end)
+				shape_dragging = false
+				touch_shape_id = -1
+				cursor_overlay.queue_redraw()
+			if tid == touch_pan_id:
+				touch_pan_id = -1
+			active_touches.erase(tid)
+			touch_last_grid.erase(tid)
+			if active_touches.is_empty():
+				pinch_active = false
 		accept_event()
 		return
 
 	if event is InputEventScreenDrag:
-		var gp := _screen_to_grid(event.position)
+		var tid: int = event.index
+		var pos: Vector2 = event.position
+		active_touches[tid] = pos
+
+		if active_touches.size() >= 2:
+			var keys: Array = active_touches.keys()
+			var p0: Vector2 = active_touches[keys[0]]
+			var p1: Vector2 = active_touches[keys[1]]
+			var dist: float = p0.distance_to(p1)
+			var mid: Vector2 = (p0 + p1) * 0.5
+			if pinch_prev_dist > 12.0 and dist > 12.0:
+				var scale_px: float = _get_base_fit_scale() * cam_zoom
+				if scale_px > 0.0:
+					cam_center -= (mid - pinch_prev_mid) / scale_px
+				var ratio: float = dist / pinch_prev_dist
+				_zoom_around_screen_point(cam_zoom * ratio, mid)
+			pinch_prev_dist = dist
+			pinch_prev_mid = mid
+			accept_event()
+			return
+
+		if pinch_active:
+			accept_event()
+			return
+
+		if tid == touch_pan_id:
+			var s_pan: float = _get_base_fit_scale() * cam_zoom
+			if s_pan > 0.0:
+				cam_center -= (pos - touch_pan_last) / s_pan
+				_update_canvas_transform()
+			touch_pan_last = pos
+			accept_event()
+			return
+
+		var gp := _screen_to_grid(pos)
 		hover_grid_pos = gp
-		inspect_grid_pos = gp
-		if tool_mode != ToolMode.EXPLODE and tool_mode != ToolMode.PICK:
-			var prev: Vector2i = touch_last_pos.get(event.index, Vector2i(-1, -1))
+		if gp.x >= 0:
+			inspect_grid_pos = gp
+
+		if shape_dragging and tid == touch_shape_id:
+			if gp.x >= 0:
+				shape_end = gp
+				cursor_overlay.queue_redraw()
+			accept_event()
+			return
+
+		if tool_mode != ToolMode.EXPLODE and tool_mode != ToolMode.PICK and tool_mode != ToolMode.FILL:
+			var prev: Vector2i = touch_last_grid.get(tid, Vector2i(-1, -1))
 			_apply_tool_at(gp, prev, false)
-			touch_last_pos[event.index] = gp
+			touch_last_grid[tid] = gp
 		accept_event()
 		return
 
+	# --- DESKTOP MOUSE ---
 	if event is InputEventMouseButton:
 		if event.device == InputEvent.DEVICE_ID_EMULATION:
 			return
-		var local := canvas_rect.get_local_mouse_position()
+		var local: Vector2 = event.position
 		var gp := _screen_to_grid(local)
+
 		if event.button_index == MOUSE_BUTTON_WHEEL_UP and event.pressed:
-			slider_brush.value = minf(20.0, slider_brush.value + 1.0)
+			if Input.is_key_pressed(KEY_CTRL) or Input.is_key_pressed(KEY_ALT):
+				_zoom_around_screen_point(cam_zoom * 1.18, local)
+			else:
+				slider_brush.value = minf(20.0, slider_brush.value + 1.0)
 			accept_event()
 			return
 		elif event.button_index == MOUSE_BUTTON_WHEEL_DOWN and event.pressed:
-			slider_brush.value = maxf(0.0, slider_brush.value - 1.0)
+			if Input.is_key_pressed(KEY_CTRL) or Input.is_key_pressed(KEY_ALT):
+				_zoom_around_screen_point(cam_zoom / 1.18, local)
+			else:
+				slider_brush.value = maxf(0.0, slider_brush.value - 1.0)
 			accept_event()
 			return
 
-		if event.button_index == MOUSE_BUTTON_MIDDLE and event.pressed:
-			hover_grid_pos = gp
-			inspect_grid_pos = gp
-			_pick_hovered()
+		if event.button_index == MOUSE_BUTTON_MIDDLE:
+			if event.pressed:
+				panning_mouse = true
+				pan_last_pos = local
+			else:
+				panning_mouse = false
 			accept_event()
 			return
 
 		if event.button_index == MOUSE_BUTTON_LEFT:
-			if event.pressed and gp.x >= 0:
-				inspect_grid_pos = gp
-				if tool_mode == ToolMode.EXPLODE or tool_mode == ToolMode.PICK:
-					_apply_tool_at(gp, Vector2i(-1, -1), false)
-					_refresh_canvas()
+			if event.pressed:
+				if tool_mode == ToolMode.PAN:
+					panning_mouse = true
+					pan_last_pos = local
 					accept_event()
 					return
-				elif Input.is_key_pressed(KEY_SHIFT) and tool_mode == ToolMode.DRAW:
-					line_mode = true
-					line_start = gp
-					hover_grid_pos = gp
-					cursor_overlay.queue_redraw()
-					accept_event()
-					return
-				else:
-					drawing = true
-					erasing = false
-					last_grid_pos = gp
-					_apply_tool_at(gp, Vector2i(-1, -1), false)
-					accept_event()
+				if gp.x >= 0:
+					inspect_grid_pos = gp
+					if tool_mode == ToolMode.EXPLODE or tool_mode == ToolMode.PICK or tool_mode == ToolMode.FILL:
+						if tool_mode != ToolMode.PICK:
+							_record_undo()
+						_apply_tool_at(gp, Vector2i(-1, -1), false)
+						_refresh_canvas()
+						accept_event()
+						return
+					elif tool_mode == ToolMode.LINE or tool_mode == ToolMode.RECT or (Input.is_key_pressed(KEY_SHIFT) and tool_mode == ToolMode.DRAW):
+						shape_dragging = true
+						shape_start = gp
+						shape_end = gp
+						hover_grid_pos = gp
+						cursor_overlay.queue_redraw()
+						accept_event()
+						return
+					else:
+						_record_undo()
+						drawing = true
+						erasing = false
+						last_grid_pos = gp
+						_apply_tool_at(gp, Vector2i(-1, -1), false)
+						accept_event()
 			else:
-				if line_mode and gp.x >= 0:
-					sim.draw_line(line_start.x, line_start.y, gp.x, gp.y, brush_radius, brush_shape, selected_elem, replace_mode)
-				line_mode = false
+				panning_mouse = false
+				if shape_dragging:
+					if tool_mode == ToolMode.DRAW:
+						_record_undo()
+						sim.draw_line(shape_start.x, shape_start.y, shape_end.x, shape_end.y, brush_radius, brush_shape, selected_elem, replace_mode)
+						_refresh_canvas()
+					else:
+						_commit_shape(shape_start, shape_end)
+					shape_dragging = false
 				drawing = false
 				cursor_overlay.queue_redraw()
 
 		elif event.button_index == MOUSE_BUTTON_RIGHT:
 			if event.pressed and gp.x >= 0:
+				_record_undo()
 				erasing = true
 				drawing = true
 				last_grid_pos = gp
@@ -1187,12 +1526,21 @@ func _on_canvas_gui_input(event: InputEvent) -> void:
 	elif event is InputEventMouseMotion:
 		if event.device == InputEvent.DEVICE_ID_EMULATION:
 			return
-		var local := canvas_rect.get_local_mouse_position()
+		var local: Vector2 = event.position
+		if panning_mouse:
+			var s_pan_m: float = _get_base_fit_scale() * cam_zoom
+			if s_pan_m > 0.0:
+				cam_center -= (local - pan_last_pos) / s_pan_m
+				_update_canvas_transform()
+			pan_last_pos = local
+			return
 		var gp := _screen_to_grid(local)
 		hover_grid_pos = gp
 		if gp.x >= 0:
 			inspect_grid_pos = gp
-		if drawing and gp.x >= 0 and not line_mode:
+		if shape_dragging and gp.x >= 0:
+			shape_end = gp
+		elif drawing and gp.x >= 0:
 			_apply_tool_at(gp, last_grid_pos, erasing)
 			last_grid_pos = gp
 		cursor_overlay.queue_redraw()
@@ -1200,13 +1548,20 @@ func _on_canvas_gui_input(event: InputEvent) -> void:
 func _unhandled_input(event: InputEvent) -> void:
 	if event is InputEventMouseButton and not event.pressed:
 		if event.button_index == MOUSE_BUTTON_LEFT:
-			if line_mode and hover_grid_pos.x >= 0:
-				sim.draw_line(line_start.x, line_start.y, hover_grid_pos.x, hover_grid_pos.y, brush_radius, brush_shape, selected_elem, replace_mode)
-			line_mode = false
+			if shape_dragging:
+				if tool_mode == ToolMode.DRAW:
+					_record_undo()
+					sim.draw_line(shape_start.x, shape_start.y, shape_end.x, shape_end.y, brush_radius, brush_shape, selected_elem, replace_mode)
+				else:
+					_commit_shape(shape_start, shape_end)
+				shape_dragging = false
+			panning_mouse = false
 			drawing = false
 		elif event.button_index == MOUSE_BUTTON_RIGHT:
 			erasing = false
 			drawing = false
+		elif event.button_index == MOUSE_BUTTON_MIDDLE:
+			panning_mouse = false
 
 func _pick_hovered() -> void:
 	var gp := hover_grid_pos if hover_grid_pos.x >= 0 else inspect_grid_pos
@@ -1215,11 +1570,11 @@ func _pick_hovered() -> void:
 	var id: int = sim.get_element_at(gp.x, gp.y)
 	if id >= 0 and elem_by_id.has(id):
 		_select_element(id)
-		var tmp := int(round(sim.get_temp_at(gp.x, gp.y)))
+		var tmp: int = int(round(sim.get_temp_at(gp.x, gp.y)))
 		_show_toast("Выбран: %s (%d°C)" % [str(elem_by_id[id]["name"]), tmp])
 
 func _process(delta: float) -> void:
-	var dt := minf(delta, 0.05)
+	var dt: float = minf(delta, 0.05)
 
 	if toast_timer > 0.0:
 		toast_timer -= dt
@@ -1229,19 +1584,20 @@ func _process(delta: float) -> void:
 			lbl_toast.text = ""
 			toast_text_cache = ""
 
-	# Continuous pouring when holding finger/mouse still
-	if tool_mode != ToolMode.EXPLODE and tool_mode != ToolMode.PICK and not drawer_open:
-		for idx in touch_last_pos.keys():
-			var tp: Vector2i = touch_last_pos[idx]
-			_apply_tool_at(tp, tp, false)
-		if drawing and not line_mode and hover_grid_pos.x >= 0:
-			_apply_tool_at(hover_grid_pos, hover_grid_pos, erasing)
+	# Continuous pouring when holding finger/mouse still (never during pinch/shape/pan!)
+	if not pinch_active and not shape_dragging and not drawer_open and not panning_mouse:
+		if tool_mode in [ToolMode.DRAW, ToolMode.ERASE, ToolMode.IGNITE]:
+			for tid in touch_last_grid.keys():
+				var tp: Vector2i = touch_last_grid[tid]
+				_apply_tool_at(tp, tp, false)
+			if drawing and hover_grid_pos.x >= 0:
+				_apply_tool_at(hover_grid_pos, hover_grid_pos, erasing)
 
-	# Accumulator-driven time speed (supports bullet-time 0.1x up to 2x!)
+	# Accumulator-driven time speed (0.1x bullet-time up to 2x!)
 	if not paused:
-		var speed: float = SPEED_STEPS[sim_speed_idx]
+		var speed: float = float(SPEED_STEPS[sim_speed_idx])
 		sim_accum += dt * speed * BASE_STEP_HZ
-		var steps := mini(int(floor(sim_accum)), 4)
+		var steps: int = mini(int(floor(sim_accum)), 4)
 		if steps > 0:
 			sim_accum -= float(steps)
 			sim.step(steps)
@@ -1254,26 +1610,31 @@ func _process(delta: float) -> void:
 	if shake > prev_shake + 1.2:
 		_trigger_haptic(24)
 	prev_shake = shake
+	var base_rect: Rect2 = _get_image_rect()
 	if shake > 0.05:
-		canvas_rect.position = Vector2(rng.randf_range(-shake, shake), rng.randf_range(-shake, shake))
+		canvas_rect.position = base_rect.position + Vector2(rng.randf_range(-shake, shake), rng.randf_range(-shake, shake))
 	else:
-		canvas_rect.position = Vector2.ZERO
+		canvas_rect.position = base_rect.position
 
-	var inspect_text := ""
-	var inspect_hot := false
+	var inspect_text: String = ""
+	var inspect_temp: float = 22.0
 	var gp := hover_grid_pos if hover_grid_pos.x >= 0 else inspect_grid_pos
 	if gp.x >= 0:
 		var hid: int = sim.get_element_at(gp.x, gp.y)
-		var htemp: float = sim.get_temp_at(gp.x, gp.y)
+		inspect_temp = sim.get_temp_at(gp.x, gp.y)
 		var hname: String = str(elem_by_id[hid]["name"]) if elem_by_id.has(hid) else "?"
-		inspect_text = "%s %d°C  |  " % [hname, int(round(htemp))]
-		inspect_hot = htemp >= 90.0
+		inspect_text = "%s %d°C  |  " % [hname, int(round(inspect_temp))]
 
-	var status_str := "%s%d FPS" % [inspect_text, Engine.get_frames_per_second()]
-	var full_status := "%s%d кл. | %d FPS" % [inspect_text, sim.get_active_count(), Engine.get_frames_per_second()]
+	var status_str: String = "%s%d FPS" % [inspect_text, Engine.get_frames_per_second()]
+	var full_status: String = "%s%d кл. | %d FPS" % [inspect_text, sim.get_active_count(), Engine.get_frames_per_second()]
 	lbl_status.text = status_str if is_android else full_status
 	floating_lbl_status.text = status_str
-	var status_col := Color(1.0, 0.72, 0.30) if inspect_hot else Color(0.84, 0.90, 0.98)
+
+	var status_col := Color(0.84, 0.90, 0.98)
+	if inspect_temp >= 90.0:
+		status_col = Color(1.0, 0.72, 0.30)
+	elif inspect_temp < 0.0:
+		status_col = Color(0.55, 0.90, 1.0)
 	lbl_status.add_theme_color_override("font_color", status_col)
 	floating_lbl_status.add_theme_color_override("font_color", status_col)
 
@@ -1283,16 +1644,57 @@ func _refresh_canvas() -> void:
 	texture.update(image)
 
 func _draw_cursor_overlay() -> void:
-	var rect := _get_image_rect()
-	cursor_overlay.draw_rect(rect.grow(1.0), Color(0.24, 0.29, 0.38, 0.9), false, 1.5)
+	var rect: Rect2 = _get_image_rect()
+	cursor_overlay.draw_rect(rect.grow(1.0), Color(0.26, 0.32, 0.44, 0.9), false, 1.5)
 
-	if not mouse_in_canvas or hover_grid_pos.x < 0 or is_android:
+	var px: float = rect.size.x / float(SIM_WIDTH)
+	var py: float = rect.size.y / float(SIM_HEIGHT)
+
+	# Crisp subtle pixel grid when zoomed in close (>= 3.0x)!
+	if show_grid and cam_zoom >= 3.0 and px >= 8.0:
+		var holder_sz: Vector2 = canvas_holder.size
+		var gx0: int = maxi(0, int(floor(-rect.position.x / px)))
+		var gx1: int = mini(SIM_WIDTH, int(ceil((holder_sz.x - rect.position.x) / px)))
+		var gy0: int = maxi(0, int(floor(-rect.position.y / py)))
+		var gy1: int = mini(SIM_HEIGHT, int(ceil((holder_sz.y - rect.position.y) / py)))
+		var grid_col := Color(1.0, 1.0, 1.0, 0.07)
+		for gx in range(gx0, gx1 + 1):
+			var lx: float = rect.position.x + float(gx) * px
+			cursor_overlay.draw_line(Vector2(lx, maxf(0.0, rect.position.y)), Vector2(lx, minf(holder_sz.y, rect.position.y + rect.size.y)), grid_col, 1.0)
+		for gy in range(gy0, gy1 + 1):
+			var ly: float = rect.position.y + float(gy) * py
+			cursor_overlay.draw_line(Vector2(maxf(0.0, rect.position.x), ly), Vector2(minf(holder_sz.x, rect.position.x + rect.size.x), ly), grid_col, 1.0)
+
+	# Live preview for Line / Rect shape tools (works on both Android touch & desktop!)
+	if shape_dragging and shape_start.x >= 0 and shape_end.x >= 0:
+		var p_col := Color(1.0, 0.85, 0.35, 0.92)
+		if elem_by_id.has(selected_elem):
+			var einfo: Dictionary = elem_by_id[selected_elem]
+			p_col = Color8(int(einfo["r"]), int(einfo["g"]), int(einfo["b"])).lightened(0.32)
+			p_col.a = 0.92
+		if tool_mode == ToolMode.RECT:
+			var x0: int = mini(shape_start.x, shape_end.x)
+			var x1: int = maxi(shape_start.x, shape_end.x)
+			var y0: int = mini(shape_start.y, shape_end.y)
+			var y1: int = maxi(shape_start.y, shape_end.y)
+			var pr := Rect2(
+				rect.position + Vector2(float(x0) * px, float(y0) * py),
+				Vector2(float(x1 - x0 + 1) * px, float(y1 - y0 + 1) * py)
+			)
+			if rect_filled:
+				var fill_c := Color(p_col.r, p_col.g, p_col.b, 0.25)
+				cursor_overlay.draw_rect(pr, fill_c, true)
+			var thick_px: float = maxf(2.0, float(maxi(1, brush_radius / 2 + 1)) * px)
+			cursor_overlay.draw_rect(pr, p_col, false, thick_px)
+		else:
+			var sp := rect.position + Vector2((float(shape_start.x) + 0.5) * px, (float(shape_start.y) + 0.5) * py)
+			var ep := rect.position + Vector2((float(shape_end.x) + 0.5) * px, (float(shape_end.y) + 0.5) * py)
+			cursor_overlay.draw_line(sp, ep, p_col, maxf(2.0, (float(brush_radius) * 2.0 + 1.0) * px * 0.5))
+
+	if not mouse_in_canvas or hover_grid_pos.x < 0 or is_android or tool_mode == ToolMode.PAN:
 		return
 
-	var px := rect.size.x / float(SIM_WIDTH)
-	var py := rect.size.y / float(SIM_HEIGHT)
-	var center := rect.position + Vector2((hover_grid_pos.x + 0.5) * px, (hover_grid_pos.y + 0.5) * py)
-
+	var center: Vector2 = rect.position + Vector2((float(hover_grid_pos.x) + 0.5) * px, (float(hover_grid_pos.y) + 0.5) * py)
 	var col := Color(1.0, 0.92, 0.72, 0.9)
 	if tool_mode == ToolMode.EXPLODE:
 		col = Color(1.0, 0.32, 0.22, 0.95)
@@ -1305,16 +1707,14 @@ func _draw_cursor_overlay() -> void:
 		col = Color8(int(info["r"]), int(info["g"]), int(info["b"])).lightened(0.35)
 		col.a = 0.9
 
-	var draw_r := (brush_radius + 0.5) * px
+	var draw_r: float = (float(brush_radius) + 0.5) * px
 	if tool_mode == ToolMode.EXPLODE:
-		draw_r = maxi(10, brush_radius * 2 + 8) * px
+		draw_r = float(maxi(10, brush_radius * 2 + 8)) * px
+	elif tool_mode == ToolMode.FILL:
+		draw_r = maxf(6.0, px * 2.5)
 
-	if brush_shape == 0 or tool_mode == ToolMode.EXPLODE:
+	if brush_shape == 0 or tool_mode == ToolMode.EXPLODE or tool_mode == ToolMode.FILL:
 		cursor_overlay.draw_arc(center, maxf(draw_r, 3.0), 0.0, TAU, 32, col, 1.5)
 	else:
 		var box := Rect2(center - Vector2(draw_r, draw_r), Vector2(draw_r * 2.0, draw_r * 2.0))
 		cursor_overlay.draw_rect(box, col, false, 1.5)
-
-	if line_mode:
-		var start_p := rect.position + Vector2((line_start.x + 0.5) * px, (line_start.y + 0.5) * py)
-		cursor_overlay.draw_line(start_p, center, col, 2.0)

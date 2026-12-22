@@ -107,6 +107,16 @@ jobs:
       - name: Import Godot project
         run: godot --headless --path godot --import --quit || true
 
+      - name: Validate GDScript syntax (main.gd)
+        run: |
+          sed 's/\bPixelSim\b/Node/g' godot/scripts/main.gd > /tmp/check_main.gd
+          godot --headless --path godot --script /tmp/check_main.gd --check-only 2>&1 | tee /tmp/gdcheck.log
+          if grep -E 'SCRIPT ERROR|Parse Error' /tmp/gdcheck.log; then
+            echo "GDScript validation failed!"
+            exit 1
+          fi
+          rm -f /tmp/check_main.gd /tmp/gdcheck.log
+
       - name: Export PixelBoom.apk
         run: godot --headless --path godot --export-debug "Android" ../PixelBoom.apk
 

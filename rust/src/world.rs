@@ -94,7 +94,11 @@ pub struct World {
     frame_counter: u32,
     rng_state: u64,
     snapshot: Option<WorldSnapshot>,
+    undo_stack: Vec<WorldSnapshot>,
+    redo_stack: Vec<WorldSnapshot>,
 }
+
+const MAX_UNDO_STEPS: usize = 12;
 
 impl World {
     pub fn new(width: usize, height: usize) -> Self {
@@ -115,6 +119,8 @@ impl World {
             frame_counter: 0,
             rng_state: 0x9E37_79B9_7F4A_7C15,
             snapshot: None,
+            undo_stack: Vec::with_capacity(MAX_UNDO_STEPS),
+            redo_stack: Vec::with_capacity(MAX_UNDO_STEPS),
         }
     }
 
@@ -212,6 +218,7 @@ impl World {
 
     pub fn load_snapshot(&mut self) -> bool {
         if let Some(snap) = self.snapshot.clone() {
+            self.push_undo();
             self.cells = snap.cells;
             self.temp = snap.temp;
             self.debris.clear();
@@ -221,6 +228,133 @@ impl World {
         } else {
             false
         }
+    }
+
+    pub fn push_undo(&mut self) {
+        if self.undo_stack.len() >= MAX_UNDO_STEPS {
+            self.undo_stack.remove(0);
+        }
+        self.undo_stack.push(WorldSnapshot {
+            cells: self.cells.clone(),
+            temp: self.temp.clone(),
+        });
+        self.redo_stack.clear();
+    }
+
+    pub fn undo(&mut self) -> bool {
+        if let Some(prev) = self.undo_stack.pop() {
+            let cur = WorldSnapshot {
+                cells: std::mem::replace(&mut self.cells, prev.cells),
+                temp: std::mem::replace(&mut self.temp, prev.temp),
+            };
+            if self.redo_stack.len() >= MAX_UNDO_STEPS {
+                self.redo_stack.remove(0);
+            }
+            self.redo_stack.push(cur);
+            self.debris.clear();
+            self.flashes.clear();
+            self.shake = 0.0;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn redo(&mut self) -> bool {
+        if let Some(next) = self.redo_stack.pop() {
+            let cur = WorldSnapshot {
+                cells: std::mem::replace(&mut self.cells, next.cells),
+                temp: std::mem::replace(&mut self.temp, next.temp),
+            };
+            if self.undo_stack.len() >= MAX_UNDO_STEPS {
+                self.undo_stack.remove(0);
+            }
+            self.undo_stack.push(cur);
+            self.debris.clear();
+            self.flashes.clear();
+            self.shake = 0.0;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.undo_stack.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.redo_stack.is_empty()
+    }
+
+    pub fn draw_rect(
+        &mut self,
+        x0: i32,
+        y0: i32,
+        x1: i32,
+        y1: i32,
+        thickness: i32,
+        filled: bool,
+        elem: Element,
+        replace: bool,
+    ) {
+        let min_x = x0.min(x1).max(0);
+        let max_x = x0.max(x1).min(self.width as i32 - 1);
+        let min_y = y0.min(y1).max(0);
+        let max_y = y0.max(y1).min(self.height as i32 - 1);
+        let t = thickness.max(1);
+        for y in min_y..=max_y {
+            for x in min_x..=max_x {
+                let is_edge = x - min_x < t || max_x - x < t || y - min_y < t || max_y - y < t;
+                if filled || is_edge {
+                    let i = self.idx(x as usize, y as usize);
+                    if elem == Element::Empty || replace || self.cells[i].elem == Element::Empty {
+                        self.set_cell(x, y, elem);
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn flood_fill(&mut self, start_x: i32, start_y: i32, elem: Element) -> usize {
+        if !self.in_bounds(start_x, start_y) {
+            return 0;
+        }
+        let target = self.get(start_x, start_y);
+        if target == elem {
+            return 0;
+        }
+        let w = self.width as i32;
+        let h = self.height as i32;
+        let mut stack: Vec<(i32, i32)> = Vec::with_capacity(1024);
+        stack.push((start_x, start_y));
+        let mut filled = 0usize;
+        let limit = (self.width * self.height).min(30_000);
+
+        while let Some((x, y)) = stack.pop() {
+            if x < 0 || y < 0 || x >= w || y >= h || filled >= limit {
+                continue;
+            }
+            let i = self.idx(x as usize, y as usize);
+            if self.cells[i].elem != target {
+                continue;
+            }
+            self.set_cell(x, y, elem);
+            filled += 1;
+            if x > 0 {
+                stack.push((x - 1, y));
+            }
+            if x + 1 < w {
+                stack.push((x + 1, y));
+            }
+            if y > 0 {
+                stack.push((x, y - 1));
+            }
+            if y + 1 < h {
+                stack.push((x, y + 1));
+            }
+        }
+        filled
     }
 
     pub fn draw_brush(&mut self, cx: i32, cy: i32, radius: i32, shape: i32, elem: Element, replace: bool) {
@@ -319,8 +453,21 @@ impl World {
                     Element::Metal | Element::Water => {
                         self.cells[i].charge = 16;
                     }
-                    Element::Gunpowder | Element::Nitro | Element::C4 => {
+                    Element::Gunpowder | Element::Nitro | Element::C4 | Element::Tnt => {
                         self.cells[i].life = 1;
+                    }
+                    Element::Firework => {
+                        if self.cells[i].life == 0 {
+                            self.cells[i].life = 28 + (self.rand_range(22) as u8);
+                        }
+                    }
+                    Element::Napalm => {
+                        if self.cells[i].life == 0 {
+                            self.cells[i].life = 190;
+                        }
+                    }
+                    Element::Cloud => {
+                        self.cells[i].charge = 16;
                     }
                     Element::Fuse => {
                         if self.cells[i].life == 0 {
@@ -473,6 +620,12 @@ impl World {
                     if elem == Element::Thermite && self.cells[i].life == 0 {
                         self.cells[i].life = 160;
                     }
+                    if elem == Element::Firework && self.cells[i].life == 0 {
+                        self.cells[i].life = 24 + (self.rand_range(18) as u8);
+                    }
+                    if elem == Element::Napalm && self.cells[i].life == 0 {
+                        self.cells[i].life = 190;
+                    }
                     if elem == Element::Ice {
                         self.set_cell(x, y, Element::Water);
                     }
@@ -505,6 +658,57 @@ impl World {
             let si = self.idx(sx as usize, sy as usize);
             if self.cells[si].elem.is_explosive() {
                 self.cells[si].life = self.cells[si].life.max(1);
+            }
+        }
+    }
+
+    pub fn firework_burst(&mut self, cx: i32, cy: i32, seed: u8) {
+        const PALETTE: [[u8; 3]; 7] = [
+            [255, 86, 120],  // coral red
+            [255, 224, 92],  // gold
+            [92, 245, 255],  // electric cyan
+            [140, 255, 110], // neon lime
+            [218, 120, 255], // violet
+            [255, 152, 64],  // amber
+            [255, 120, 220], // magenta
+        ];
+        let base_col = PALETTE[(seed as usize) % PALETTE.len()];
+        let accent_col = PALETTE[((seed as usize) + 3) % PALETTE.len()];
+        self.shake = (self.shake + 2.6).min(14.0);
+        self.flashes.push(FlashRing {
+            x: cx as f32,
+            y: cy as f32,
+            radius: 1.5,
+            max_radius: 18.0,
+            life: 10,
+            max_life: 10,
+        });
+        let count = 34usize;
+        for idx in 0..count {
+            if self.debris.len() >= 900 {
+                break;
+            }
+            let angle = (idx as f32 / count as f32) * std::f32::consts::TAU + (self.rand_f32() - 0.5) * 0.2;
+            let spd = 1.8 + self.rand_f32() * 2.8;
+            let col = if idx % 3 == 0 { accent_col } else { base_col };
+            let life = 24 + (self.rand_range(24) as u8);
+            self.debris.push(Debris {
+                x: cx as f32,
+                y: cy as f32,
+                vx: angle.cos() * spd,
+                vy: angle.sin() * spd - 0.35,
+                elem: Element::Fire,
+                color: col,
+                life,
+                is_spark: true,
+            });
+        }
+        // Small warm puff inside burst center
+        for dy in -2..=2 {
+            for dx in -2..=2 {
+                if dx * dx + dy * dy <= 5 {
+                    self.set_cell_if_empty(cx + dx, cy + dy, Element::Fire);
+                }
             }
         }
     }
@@ -613,17 +817,26 @@ impl World {
                         if ne == Element::Water && self.rand_range(100) < 35 {
                             continue;
                         }
+                        if ne == Element::Battery {
+                            continue;
+                        }
                         self.cells[ni].charge = 16;
                         self.cells[ni].clock = self.tick;
                         self.temp[ni] = self.temp[ni].max(95.0);
                     } else if ne.is_explosive() && self.cells[ni].life == 0 {
                         self.cells[ni].life = 1;
+                    } else if ne == Element::Firework && self.cells[ni].life == 0 {
+                        self.cells[ni].life = 28 + (self.rand_range(20) as u8);
+                    } else if ne == Element::Cloud {
+                        self.cells[ni].charge = 16;
                     } else if ne == Element::Fuse && self.cells[ni].life == 0 {
                         self.cells[ni].life = 12;
                     } else if ne == Element::Thermite && self.cells[ni].life == 0 {
                         self.cells[ni].life = 160;
                     } else if ne == Element::Oil && self.cells[ni].life == 0 && self.rand_range(100) < 40 {
                         self.cells[ni].life = 28;
+                    } else if ne == Element::Napalm && self.cells[ni].life == 0 {
+                        self.cells[ni].life = 190;
                     }
                 }
             }
@@ -713,6 +926,273 @@ impl World {
                     return;
                 }
             }
+            Element::Tnt => {
+                if cell.life > 0 {
+                    if cell.life == 1 {
+                        pending_blasts.push((x, y, 26, 1.9, 1550.0));
+                        return;
+                    }
+                    self.cells[i].life -= 1;
+                } else if t > 260.0 || self.has_neighbor(x, y, Element::Fire) || self.has_neighbor(x, y, Element::Lava) || self.has_neighbor(x, y, Element::Spark) {
+                    self.cells[i].life = 4;
+                }
+                return;
+            }
+            Element::Battery => {
+                // Periodically emit electrical pulses into touching conductors & ignitables!
+                let phase = self.frame_counter.wrapping_add((x as u32) * 3).wrapping_add((y as u32) * 5);
+                if phase % 16 == 0 {
+                    self.cells[i].charge = 15;
+                    for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                        let nx = x + dx;
+                        let ny = y + dy;
+                        if !self.in_bounds(nx, ny) {
+                            continue;
+                        }
+                        let ni = self.idx(nx as usize, ny as usize);
+                        let ne = self.cells[ni].elem;
+                        if ne.conducts_electricity() && ne != Element::Battery && self.cells[ni].charge == 0 {
+                            self.cells[ni].charge = 16;
+                            self.cells[ni].clock = self.tick;
+                        } else if ne == Element::Fuse && self.cells[ni].life == 0 {
+                            self.cells[ni].life = 12;
+                        } else if ne == Element::Firework && self.cells[ni].life == 0 {
+                            self.cells[ni].life = 28 + (self.rand_range(20) as u8);
+                        } else if ne == Element::Cloud {
+                            self.cells[ni].charge = 16;
+                        }
+                    }
+                }
+                return;
+            }
+            Element::Firework => {
+                if cell.life == 0
+                    && (t > 190.0
+                        || self.has_neighbor(x, y, Element::Fire)
+                        || self.has_neighbor(x, y, Element::Lava)
+                        || self.has_neighbor(x, y, Element::Spark))
+                {
+                    let fuse = 26 + (self.rand_range(24) as u8);
+                    self.cells[i].life = fuse;
+                    cell.life = fuse;
+                }
+                if cell.life > 0 {
+                    if cell.life <= 1 || y <= 4 {
+                        self.firework_burst(x, y, cell.variant);
+                        self.set_cell(x, y, Element::Fire);
+                        return;
+                    }
+                    self.cells[i].life = cell.life - 1;
+                    let drift = (self.rand_range(3) as i32) - 1;
+                    let tx = x + if self.rand_range(100) < 35 { drift } else { 0 };
+                    let ty = y - 1;
+                    if self.in_bounds(tx, ty) {
+                        let above = self.get(tx, ty);
+                        if above == Element::Empty || above.is_gas() {
+                            self.set_cell(x, y, Element::Empty);
+                            let ti = self.idx(tx as usize, ty as usize);
+                            self.cells[ti] = Cell {
+                                elem: Element::Firework,
+                                variant: cell.variant,
+                                life: cell.life - 1,
+                                charge: 0,
+                                clock: self.tick,
+                            };
+                            self.temp[ti] = 420.0;
+                            if self.rand_range(100) < 75 {
+                                self.set_cell(x, y, Element::Fire);
+                            }
+                            return;
+                        } else if above.is_solid() {
+                            // Hit ceiling — burst!
+                            self.firework_burst(x, y, cell.variant);
+                            self.set_cell(x, y, Element::Fire);
+                            return;
+                        }
+                    }
+                    // Also allow falling/rising step if not launched yet
+                    return;
+                }
+            }
+            Element::Napalm => {
+                if cell.life == 0
+                    && (t > 125.0
+                        || self.has_neighbor(x, y, Element::Fire)
+                        || self.has_neighbor(x, y, Element::Lava)
+                        || self.has_neighbor(x, y, Element::Spark))
+                {
+                    self.cells[i].life = 190;
+                    cell.life = 190;
+                }
+                if cell.life > 0 {
+                    self.temp[i] = self.temp[i].max(1080.0);
+                    if self.rand_range(100) < 62 {
+                        let fx = x + (self.rand_range(3) as i32) - 1;
+                        self.set_cell_if_empty(fx, y - 1, Element::Fire);
+                    }
+                    if self.rand_range(100) < 18 {
+                        let sx = x + (self.rand_range(3) as i32) - 1;
+                        self.set_cell_if_empty(sx, y - 1, Element::Smoke);
+                    }
+                    if cell.life <= 1 {
+                        self.set_cell(x, y, Element::Smoke);
+                        return;
+                    }
+                    if self.rand_range(100) < 16 {
+                        self.cells[i].life = cell.life - 1;
+                    }
+                }
+            }
+            Element::Ln2 => {
+                // Ultra-cold liquid nitrogen (-196°C) freezes water, cools lava & steam!
+                self.temp[i] = self.temp[i].min(-175.0);
+                for (dx, dy) in [(0, 1), (1, 0), (-1, 0), (0, -1)] {
+                    let nx = x + dx;
+                    let ny = y + dy;
+                    if !self.in_bounds(nx, ny) {
+                        continue;
+                    }
+                    let ni = self.idx(nx as usize, ny as usize);
+                    self.temp[ni] = self.temp[ni].min(-80.0);
+                    match self.cells[ni].elem {
+                        Element::Water => {
+                            self.set_cell(nx, ny, Element::Ice);
+                            self.temp[ni] = -25.0;
+                        }
+                        Element::SaltWater if self.rand_range(100) < 40 => {
+                            self.set_cell(nx, ny, Element::Ice);
+                            self.temp[ni] = -28.0;
+                        }
+                        Element::Lava => {
+                            self.set_cell(nx, ny, Element::Stone);
+                            self.set_cell(x, y, Element::Steam);
+                            self.temp[i] = -30.0;
+                            return;
+                        }
+                        Element::MoltenMetal => {
+                            self.set_cell(nx, ny, Element::Metal);
+                            self.set_cell(x, y, Element::Steam);
+                            self.temp[i] = -30.0;
+                            return;
+                        }
+                        Element::Fire => {
+                            self.set_cell(nx, ny, Element::Steam);
+                            self.temp[ni] = -20.0;
+                        }
+                        Element::Steam => {
+                            self.set_cell(nx, ny, Element::Water);
+                            self.temp[ni] = 2.0;
+                        }
+                        _ => {}
+                    }
+                }
+                // Slowly release wispy cold mist on exposed surface
+                if self.in_bounds(x, y - 1) && self.get(x, y - 1) == Element::Empty && self.rand_range(1000) < 6 {
+                    self.set_cell(x, y - 1, Element::Steam);
+                    let ai = self.idx(x as usize, (y - 1) as usize);
+                    self.temp[ai] = -40.0;
+                    self.cells[ai].life = 35;
+                }
+            }
+            Element::Salt => {
+                // Dissolve in fresh water -> SaltWater; melt ice -> Water!
+                if let Some((wx, wy)) = self.find_neighbor(x, y, Element::Water) {
+                    if self.rand_range(100) < 35 {
+                        self.set_cell(wx, wy, Element::SaltWater);
+                        self.set_cell(x, y, Element::Empty);
+                        return;
+                    }
+                }
+                if let Some((ix, iy)) = self.find_neighbor(x, y, Element::Ice) {
+                    if self.rand_range(100) < 12 {
+                        self.set_cell(ix, iy, Element::Water);
+                        self.set_cell(x, y, Element::SaltWater);
+                        return;
+                    }
+                }
+            }
+            Element::SaltWater => {
+                // Boils at slightly higher temp (102°C) and leaves Salt residue!
+                if t >= 102.0 {
+                    let boil_chance = if t > 180.0 { 55 } else if t > 130.0 { 28 } else { 12 };
+                    if self.rand_range(100) < boil_chance {
+                        let steam_temp = t.clamp(112.0, 145.0);
+                        if self.rand_range(100) < 28 {
+                            self.set_cell(x, y, Element::Salt);
+                            self.set_cell_if_empty(x, y - 1, Element::Steam);
+                        } else {
+                            self.set_cell(x, y, Element::Steam);
+                            self.temp[i] = steam_temp;
+                        }
+                        return;
+                    }
+                }
+                if t > 38.0 && self.in_bounds(x, y - 1) && self.get(x, y - 1) == Element::SaltWater {
+                    let ai = self.idx(x as usize, (y - 1) as usize);
+                    if t > self.temp[ai] + 8.0 && self.rand_range(100) < 48 {
+                        self.swap(x, y, x, y - 1);
+                        return;
+                    }
+                }
+                if let Some((fx, fy)) = self.find_neighbor(x, y, Element::Fire) {
+                    self.set_cell(fx, fy, Element::Steam);
+                    self.set_cell(x, y, if self.rand_range(100) < 25 { Element::Salt } else { Element::Steam });
+                    return;
+                }
+                if let Some((lx, ly)) = self.find_neighbor(x, y, Element::Lava) {
+                    self.set_cell(lx, ly, Element::Stone);
+                    self.set_cell(x, y, if self.rand_range(100) < 25 { Element::Salt } else { Element::Steam });
+                    return;
+                }
+            }
+            Element::Mercury => {
+                // Ultra-dense liquid metal: conducts heat & electricity cleanly, sinks under almost everything!
+            }
+            Element::Cloud => {
+                // Fluffy storm cloud: drifts sideways, rains Water, fires Spark lightning if charged!
+                if cell.charge > 10 && self.rand_range(100) < 25 {
+                    let mut ly = y + 1;
+                    let mut lx = x;
+                    for _ in 0..10 {
+                        if !self.in_bounds(lx, ly) {
+                            break;
+                        }
+                        let below = self.get(lx, ly);
+                        if below == Element::Empty || below == Element::Cloud {
+                            if below == Element::Empty {
+                                self.set_cell(lx, ly, Element::Spark);
+                            }
+                            lx += (self.rand_range(3) as i32) - 1;
+                            ly += 1;
+                        } else {
+                            let bi = self.idx(lx as usize, ly as usize);
+                            if below.conducts_electricity() {
+                                self.cells[bi].charge = 16;
+                            } else if below.is_explosive() {
+                                self.cells[bi].life = 1;
+                            } else if below == Element::Wood || below == Element::Plant || below == Element::Fuse {
+                                self.cells[bi].life = 14;
+                            }
+                            break;
+                        }
+                    }
+                    self.cells[i].charge = 0;
+                }
+                if self.rand_range(1000) < 10 {
+                    if self.in_bounds(x, y + 1) && self.get(x, y + 1) == Element::Empty {
+                        self.set_cell(x, y + 1, Element::Water);
+                    }
+                }
+                // Gentle wind drift
+                if self.rand_range(100) < 14 {
+                    let dir = if (self.frame_counter / 180) & 1 == 0 { 1 } else { -1 };
+                    let nx = x + dir;
+                    if self.in_bounds(nx, y) && self.get(nx, y) == Element::Empty {
+                        self.swap(x, y, nx, y);
+                    }
+                }
+                return;
+            }
             Element::Fuse => {
                 if cell.life == 0 && (t > 180.0 || self.has_neighbor(x, y, Element::Fire) || self.has_neighbor(x, y, Element::Spark) || self.has_neighbor(x, y, Element::Lava)) {
                     self.cells[i].life = 12;
@@ -735,8 +1215,11 @@ impl World {
                                 Element::Fuse if self.cells[ni].life == 0 => {
                                     self.cells[ni].life = 12;
                                 }
-                                Element::Gunpowder | Element::Nitro | Element::C4 => {
+                                Element::Gunpowder | Element::Nitro | Element::C4 | Element::Tnt => {
                                     self.cells[ni].life = 1;
+                                }
+                                Element::Firework if self.cells[ni].life == 0 => {
+                                    self.cells[ni].life = 28 + (self.rand_range(22) as u8);
                                 }
                                 Element::Thermite if self.cells[ni].life == 0 => {
                                     self.cells[ni].life = 160;
@@ -1094,6 +1577,12 @@ impl World {
                         self.cells[ni].life = 12;
                     } else if ne == Element::Thermite && self.cells[ni].life == 0 {
                         self.cells[ni].life = 160;
+                    } else if ne == Element::Firework && self.cells[ni].life == 0 {
+                        self.cells[ni].life = 28 + (self.rand_range(20) as u8);
+                    } else if ne == Element::Cloud {
+                        self.cells[ni].charge = 16;
+                    } else if ne == Element::Napalm && self.cells[ni].life == 0 {
+                        self.cells[ni].life = 190;
                     }
                 }
                 if cell.life <= 1 {
@@ -1111,9 +1600,9 @@ impl World {
             Element::Smoke | Element::Steam => {
                 let is_steam = elem == Element::Steam;
                 // Condense cool steam back into water droplets (e.g. on cool glass/lid or cold air!)
-                if is_steam && self.has_neighbor(x, y, Element::Ice) && self.rand_range(100) < 35 {
+                if is_steam && (self.has_neighbor(x, y, Element::Ice) || self.has_neighbor(x, y, Element::Ln2)) && self.rand_range(100) < 40 {
                     self.set_cell(x, y, Element::Water);
-                    self.temp[i] = 40.0;
+                    self.temp[i] = 32.0;
                     return;
                 }
                 if cell.life <= 1 {
@@ -1214,8 +1703,8 @@ impl World {
                 }
             }
             ElementKind::Liquid => {
-                // Lava & MoltenMetal flow slower/more viscously
-                if matches!(elem, Element::Lava | Element::MoltenMetal) && self.rand_range(100) < 38 {
+                // Lava, MoltenMetal & Napalm flow slower/more viscously
+                if matches!(elem, Element::Lava | Element::MoltenMetal | Element::Napalm) && self.rand_range(100) < 42 {
                     return;
                 }
                 let below = self.get(x, y + 1);
@@ -1237,8 +1726,9 @@ impl World {
                 }
                 // Horizontal dispersion
                 let spread = match elem {
+                    Element::Napalm => 1,
                     Element::Lava | Element::MoltenMetal => 2,
-                    Element::Oil => 3,
+                    Element::Oil | Element::Mercury => 3,
                     _ => 5,
                 };
                 for dir in [d1, d2] {
@@ -1369,12 +1859,12 @@ impl World {
                 let i = row + x;
                 let elem = self.cells[i].elem;
                 let conduct = match elem {
-                    Element::Metal => 0.68,
+                    Element::Metal | Element::Mercury => 0.68,
                     Element::MoltenMetal => 0.62,
-                    Element::Water => 0.38,
+                    Element::Water | Element::SaltWater => 0.38,
                     Element::Lava => 0.32,
                     Element::Glass => 0.24,
-                    Element::Steam | Element::Fire => 0.22,
+                    Element::Steam | Element::Fire | Element::Ln2 => 0.22,
                     Element::Stone | Element::Ice => 0.18,
                     _ => 0.14,
                 };
@@ -1391,7 +1881,7 @@ impl World {
                 let mut next = cur + (avg - cur) * conduct;
                 // Realistic low ambient cooling inside solids/liquids so metal kettles hold heat!
                 let relax = match elem {
-                    Element::Lava | Element::MoltenMetal => 0.0,
+                    Element::Lava | Element::MoltenMetal | Element::Ln2 => 0.0,
                     Element::Ice => 0.0004,
                     Element::Empty => 0.010,
                     Element::Smoke | Element::Steam => 0.004,
@@ -1400,7 +1890,7 @@ impl World {
                 if relax > 0.0 {
                     next += (AMBIENT_TEMP - next) * relax;
                 }
-                self.temp[i] = next.clamp(-50.0, 2400.0);
+                self.temp[i] = next.clamp(-200.0, 2400.0);
             }
         }
     }
@@ -1501,7 +1991,7 @@ impl World {
                     let shimmer = (((i as u32).wrapping_add(fc * 5)) & 15) as i32;
                     g = (g + shimmer).min(255);
                 }
-                Element::Water => {
+                Element::Water | Element::SaltWater => {
                     if t >= 90.0 {
                         // Vigorous boiling water: bright frothy bubbles!
                         let bubble = ((i as u32).wrapping_add(fc * 7)) & 15;
@@ -1534,6 +2024,58 @@ impl World {
                         }
                     }
                 }
+                Element::Ln2 => {
+                    let shimmer = (((i as u32).wrapping_add(fc * 3)) & 15) as i32;
+                    if shimmer < 3 {
+                        r = 205;
+                        g = 248;
+                        b = 255;
+                    }
+                }
+                Element::Mercury => {
+                    // Gleaming liquid metal reflections!
+                    let sheen = (((i as u32).wrapping_add(fc * 2)) & 31) as i32;
+                    if sheen < 4 {
+                        r += 48;
+                        g += 50;
+                        b += 54;
+                    } else if sheen > 28 {
+                        r -= 28;
+                        g -= 26;
+                        b -= 22;
+                    }
+                }
+                Element::Battery => {
+                    let pulse = (((fc / 4).wrapping_add(i as u32 / 7)) & 3) as i32;
+                    if pulse == 0 {
+                        r = 175;
+                        g = 148;
+                        b = 255;
+                    }
+                }
+                Element::Tnt => {
+                    // Subtle striped TNT texture band!
+                    let y = i / w;
+                    if y % 6 == 2 || y % 6 == 3 {
+                        r = 242;
+                        g = 236;
+                        b = 224;
+                    }
+                }
+                Element::Cloud => {
+                    if cell.charge > 6 {
+                        r = 255;
+                        g = 250;
+                        b = 185;
+                    }
+                }
+                Element::Firework => {
+                    if cell.life > 0 {
+                        r = 255;
+                        g = 245;
+                        b = 160;
+                    }
+                }
                 Element::Clone => {
                     if cell.variant != 0 {
                         let tc = Element::from_u8(cell.variant).meta().color;
@@ -1542,7 +2084,7 @@ impl World {
                         b = (b + tc[2] as i32) / 2;
                     }
                 }
-                Element::Fuse | Element::Thermite | Element::Coal | Element::Wood | Element::Plant | Element::Oil => {
+                Element::Fuse | Element::Thermite | Element::Coal | Element::Wood | Element::Plant | Element::Oil | Element::Napalm => {
                     if cell.life > 0 {
                         // Burning ember glow!
                         let glow = ((fc.wrapping_add(i as u32) * 13) & 31) as i32;
@@ -1579,21 +2121,42 @@ impl World {
             self.rgba[o + 3] = 255;
         }
 
-        // Overlay flying explosion debris & spark tracers
+        // Soft additive ambient light halo around bright elements (Fire, Lava, MoltenMetal, Spark, Ln2)
+        if !heat_view {
+            for y in 1..h - 1 {
+                let row = y * w;
+                for x in 1..w - 1 {
+                    let i = row + x;
+                    let elem = self.cells[i].elem;
+                    let (gr, gg, gb): (u8, u8, u8) = match elem {
+                        Element::Fire => (24, 11, 2),
+                        Element::Lava | Element::MoltenMetal => (28, 10, 2),
+                        Element::Spark => (26, 24, 12),
+                        Element::Acid => (4, 16, 4),
+                        Element::Ln2 => (2, 12, 20),
+                        _ => continue,
+                    };
+                    for ni in [i - 1, i + 1, i - w, i + w] {
+                        if self.cells[ni].elem == Element::Empty {
+                            let no = ni * 4;
+                            self.rgba[no] = self.rgba[no].saturating_add(gr);
+                            self.rgba[no + 1] = self.rgba[no + 1].saturating_add(gg);
+                            self.rgba[no + 2] = self.rgba[no + 2].saturating_add(gb);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Overlay flying explosion debris, colored firework sparks & tracers
         for d in &self.debris {
             let x = d.x.round() as i32;
             let y = d.y.round() as i32;
             if self.in_bounds(x, y) {
                 let o = self.idx(x as usize, y as usize) * 4;
-                if d.is_spark {
-                    self.rgba[o] = 255;
-                    self.rgba[o + 1] = 235;
-                    self.rgba[o + 2] = 120;
-                } else {
-                    self.rgba[o] = d.color[0];
-                    self.rgba[o + 1] = d.color[1];
-                    self.rgba[o + 2] = d.color[2];
-                }
+                self.rgba[o] = d.color[0];
+                self.rgba[o + 1] = d.color[1];
+                self.rgba[o + 2] = d.color[2];
                 self.rgba[o + 3] = 255;
             }
         }
@@ -1628,8 +2191,8 @@ impl World {
 #[inline]
 fn temp_to_rgb(t: f32) -> (u8, u8, u8) {
     if t < 0.0 {
-        let f = ((-t) / 40.0).clamp(0.0, 1.0);
-        ((16.0 * (1.0 - f)) as u8, (130.0 + 95.0 * f) as u8, 255)
+        let f = ((-t) / 196.0).clamp(0.0, 1.0);
+        ((24.0 * (1.0 - f)) as u8, (140.0 + 105.0 * f) as u8, 255)
     } else if t < 100.0 {
         let f = (t / 100.0).clamp(0.0, 1.0);
         ((20.0 + f * 180.0) as u8, (50.0 + f * 175.0) as u8, (180.0 - f * 145.0) as u8)
@@ -1744,7 +2307,7 @@ mod tests {
         }
         assert!(steam_count > 10, "Kettle preset should actively produce steam, got {steam_count}");
         assert!(
-            w.temp.iter().all(|t| t.is_finite() && *t >= -50.0 && *t <= 2400.0),
+            w.temp.iter().all(|t| t.is_finite() && *t >= -200.0 && *t <= 2400.0),
             "Temperatures must remain finite and clamped"
         );
     }
@@ -1782,5 +2345,144 @@ mod tests {
             center_temp > 199.0 && center_temp < 200.1,
             "Uniform metal block should conserve heat, got {center_temp}"
         );
+    }
+
+    #[test]
+    fn undo_and_redo_restore_world_state() {
+        let mut w = World::new(40, 40);
+        w.set_cell(10, 10, Element::Stone);
+        w.push_undo();
+        w.set_cell(10, 10, Element::C4);
+        assert_eq!(w.get(10, 10), Element::C4);
+        assert!(w.undo());
+        assert_eq!(w.get(10, 10), Element::Stone);
+        assert!(w.redo());
+        assert_eq!(w.get(10, 10), Element::C4);
+    }
+
+    #[test]
+    fn flood_fill_fills_enclosed_kettle_only() {
+        let mut w = World::new(40, 40);
+        w.draw_rect(10, 10, 25, 25, 2, false, Element::Metal, true);
+        let filled = w.flood_fill(18, 18, Element::Water);
+        assert!(filled > 50, "Expected enclosed box to flood fill, filled={filled}");
+        assert_eq!(w.get(18, 18), Element::Water);
+        assert_eq!(w.get(2, 2), Element::Empty, "Flood fill must not leak outside");
+    }
+
+    #[test]
+    fn liquid_nitrogen_freezes_water_into_ice() {
+        let mut w = World::new(40, 40);
+        w.draw_rect(8, 25, 32, 35, 2, false, Element::Glass, true);
+        for x in 10..=30 {
+            for y in 27..=33 {
+                w.set_cell(x, y, Element::Water);
+            }
+            for y in 22..=25 {
+                w.set_cell(x, y, Element::Ln2);
+            }
+        }
+        for _ in 0..40 {
+            w.step();
+        }
+        let ice_count = w.cells.iter().filter(|c| c.elem == Element::Ice).count();
+        assert!(ice_count > 5, "Liquid nitrogen should freeze water into Ice, got {ice_count}");
+    }
+
+    #[test]
+    fn salt_water_boils_leaving_salt_residue() {
+        let mut w = World::new(40, 40);
+        for x in 12..=28 {
+            w.set_cell(x, 28, Element::Metal);
+            let i = w.idx(x as usize, 28);
+            w.temp[i] = 450.0;
+            w.set_cell(x, 27, Element::SaltWater);
+            let wi = w.idx(x as usize, 27);
+            w.temp[wi] = 160.0;
+        }
+        let mut ever_had_salt = false;
+        for _ in 0..50 {
+            w.step();
+            if w.cells.iter().any(|c| c.elem == Element::Salt) {
+                ever_had_salt = true;
+                break;
+            }
+        }
+        assert!(ever_had_salt, "Boiling SaltWater should leave Salt residue behind");
+    }
+
+    #[test]
+    fn battery_powers_adjacent_metal_wire() {
+        let mut w = World::new(40, 40);
+        w.set_cell(10, 20, Element::Battery);
+        for x in 11..=22 {
+            w.set_cell(x, 20, Element::Metal);
+        }
+        let mut charged = false;
+        for _ in 0..40 {
+            w.step();
+            if (11..=22).any(|x| w.cells[w.idx(x, 20)].charge > 0) {
+                charged = true;
+                break;
+            }
+        }
+        assert!(charged, "Battery should inject electrical charge into adjacent Metal wire");
+    }
+
+    #[test]
+    fn mercury_sinks_below_water_and_sand() {
+        let mut w = World::new(30, 40);
+        w.draw_rect(8, 30, 22, 36, 2, true, Element::Stone, true);
+        for x in 10..=20 {
+            w.set_cell(x, 24, Element::Water);
+            w.set_cell(x, 25, Element::Water);
+            w.set_cell(x, 26, Element::Water);
+            w.set_cell(x, 20, Element::Mercury);
+        }
+        for _ in 0..50 {
+            w.step();
+        }
+        let max_mercury_y = (0..40)
+            .filter(|&y| (0..30).any(|x| w.get(x, y) == Element::Mercury))
+            .max()
+            .unwrap_or(0);
+        let min_water_y = (0..40)
+            .filter(|&y| (0..30).any(|x| w.get(x, y) == Element::Water))
+            .min()
+            .unwrap_or(40);
+        assert!(max_mercury_y > min_water_y, "Mercury must sink below Water");
+    }
+
+    #[test]
+    fn firework_launches_and_bursts_into_sparks() {
+        let mut w = World::new(80, 80);
+        w.set_cell(40, 65, Element::Firework);
+        w.ignite(40, 65, 2);
+        let mut saw_burst = false;
+        for _ in 0..90 {
+            w.step();
+            if w.debris.len() >= 10 && !w.flashes.is_empty() {
+                saw_burst = true;
+                break;
+            }
+        }
+        assert!(saw_burst, "Ignited Firework should launch and burst into sparks + flash");
+    }
+
+    #[test]
+    fn all_presets_load_and_step_safely() {
+        for name in ["bunker", "lab", "volcano", "circuit", "kettle", "fireworks", "weather", "cryo"] {
+            let mut w = World::new(320, 180);
+            presets::load_preset(&mut w, name);
+            for _ in 0..60 {
+                w.step();
+            }
+            assert!(
+                w.temp.iter().all(|t| t.is_finite() && *t >= -200.0 && *t <= 2400.0),
+                "Preset {name} produced invalid temperature"
+            );
+            w.render(false);
+            w.render(true);
+        }
     }
 }
