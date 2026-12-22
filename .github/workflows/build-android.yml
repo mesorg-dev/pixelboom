@@ -7,7 +7,8 @@ on:
 
 jobs:
   build-android:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -26,14 +27,23 @@ jobs:
             rust/target
           key: ${{ runner.os }}-cargo-android-${{ hashFiles('rust/Cargo.lock') }}
 
-      - name: Install cargo-ndk
-        uses: taiki-e/install-action@cargo-ndk
-
       - name: Build libpixelboom.so (arm64-v8a)
         working-directory: rust
         env:
           RUSTFLAGS: "-C link-arg=-Wl,-z,max-page-size=16384"
-        run: cargo ndk -t arm64-v8a -p 24 build --release
+        run: |
+          NDK_HOME="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}}"
+          if [ -z "$NDK_HOME" ] && [ -d "${ANDROID_HOME}/ndk" ]; then
+            NDK_HOME="$(ls -d "${ANDROID_HOME}/ndk"/* | sort -V | tail -n 1)"
+          fi
+          echo "Using NDK: ${NDK_HOME}"
+          TOOLCHAIN="${NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="${TOOLCHAIN}/aarch64-linux-android24-clang"
+          export CC_aarch64_linux_android="${TOOLCHAIN}/aarch64-linux-android24-clang"
+          export AR_aarch64_linux_android="${TOOLCHAIN}/llvm-ar"
+          test -x "${CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER}"
+          cargo build --release --target aarch64-linux-android
+          ls -lh target/aarch64-linux-android/release/libpixelboom.so
 
       - name: Setup Java 17
         uses: actions/setup-java@v4
@@ -53,6 +63,7 @@ jobs:
           unzip -q Godot_v4.3-stable_export_templates.tpz -d /tmp/templates
           mv /tmp/templates/templates/* ~/.local/share/godot/export_templates/4.3.stable/
           rm -rf Godot_v4.3-stable_export_templates.tpz /tmp/templates
+          ls -lh ~/.local/share/godot/export_templates/4.3.stable/android_debug.apk
 
       - name: Generate debug keystore & configure Godot editor settings
         run: |
@@ -60,6 +71,10 @@ jobs:
           keytool -keyalg RSA -genkeypair -alias androiddebugkey -keypass android \
             -keystore ~/.local/share/godot/keystores/debug.keystore \
             -storepass android -dname "CN=Android Debug,O=Android,C=US" -validity 9999
+
+          echo "JAVA_HOME=${JAVA_HOME}"
+          echo "ANDROID_HOME=${ANDROID_HOME}"
+          ls -la "${ANDROID_HOME}/build-tools" || true
 
           mkdir -p ~/.config/godot
           cat <<EOF > ~/.config/godot/editor_settings-4.3.tres
@@ -73,10 +88,16 @@ jobs:
           EOF
 
       - name: Import Godot project
-        run: godot --headless --path godot --import || true
+        run: godot --headless --path godot --import --quit || true
 
       - name: Export PixelBoom.apk
         run: godot --headless --path godot --export-debug "Android" ../PixelBoom.apk
+
+      - name: Verify APK contents
+        run: |
+          ls -lh PixelBoom.apk
+          unzip -l PixelBoom.apk | grep -E 'libpixelboom\.so|lib/arm64-v8a/|pixelboom\.gdextension'
+          unzip -l PixelBoom.apk | grep -q 'lib/arm64-v8a/libpixelboom.so'
 
       - name: Upload PixelBoom.apk
         uses: actions/upload-artifact@v4
