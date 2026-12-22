@@ -1,0 +1,13 @@
+# Rust build artifacts
+rust/target/
+rust/.cargo/config.toml
+
+# Godot cache & exports
+godot/.godot/
+*.apk
+*.aab
+*.idsig
+
+# OS files
+.DS_Store
+Thumbs.db

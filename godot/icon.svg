@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" shape-rendering="crispEdges">
+  <rect width="128" height="128" rx="22" fill="#0f131c"/>
+  <rect x="8" y="8" width="112" height="112" rx="16" fill="#181f2e" stroke="#2d3850" stroke-width="4"/>
+  <!-- Outer blast pixels -->
+  <rect x="52" y="20" width="24" height="12" fill="#ff5b1f"/>
+  <rect x="24" y="44" width="12" height="24" fill="#ff5b1f"/>
+  <rect x="92" y="44" width="12" height="24" fill="#ff5b1f"/>
+  <rect x="34" y="30" width="12" height="12" fill="#ff9e22"/>
+  <rect x="82" y="30" width="12" height="12" fill="#ff9e22"/>
+  <!-- Core fireball -->
+  <rect x="38" y="34" width="52" height="52" fill="#ff731d"/>
+  <rect x="30" y="46" width="68" height="32" fill="#ff731d"/>
+  <rect x="44" y="40" width="40" height="40" fill="#ffc43d"/>
+  <rect x="52" y="48" width="24" height="24" fill="#fff6a8"/>
+  <!-- Falling sand & powder dots -->
+  <rect x="28" y="90" width="12" height="12" fill="#e0c076"/>
+  <rect x="42" y="96" width="12" height="12" fill="#4a4a50"/>
+  <rect x="56" y="92" width="12" height="12" fill="#98a6b6"/>
+  <rect x="70" y="98" width="12" height="12" fill="#6cf442"/>
+  <rect x="84" y="88" width="12" height="12" fill="#308ae0"/>
+  <!-- Flying spark pixels -->
+  <rect x="18" y="24" width="8" height="8" fill="#fff07a"/>
+  <rect x="102" y="22" width="8" height="8" fill="#fff07a"/>
+  <rect x="100" y="76" width="8" height="8" fill="#ff9e22"/>
+</svg>
