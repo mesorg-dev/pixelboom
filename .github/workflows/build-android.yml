@@ -96,8 +96,11 @@ jobs:
       - name: Verify APK contents
         run: |
           ls -lh PixelBoom.apk
-          unzip -l PixelBoom.apk | grep -E 'libpixelboom\.so|lib/arm64-v8a/|pixelboom\.gdextension'
+          unzip -l PixelBoom.apk | grep -E 'libpixelboom\.so|lib/arm64-v8a/|pixelboom\.gdextension|extension_list\.cfg|scripts/main' || true
           unzip -l PixelBoom.apk | grep -q 'lib/arm64-v8a/libpixelboom.so'
+          echo "Checking extension_list.cfg in APK:"
+          unzip -p PixelBoom.apk assets/.godot/extension_list.cfg || true
+          echo ""
 
       - name: Upload PixelBoom.apk
         uses: actions/upload-artifact@v4
