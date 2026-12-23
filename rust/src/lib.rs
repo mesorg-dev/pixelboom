@@ -123,12 +123,73 @@ impl PixelSim {
 
     #[func]
     fn set_gravity(&mut self, enabled: bool) {
-        self.world.gravity_enabled = enabled;
+        self.world.set_gravity_dir(if enabled { 1 } else { 0 });
     }
 
     #[func]
     fn get_gravity(&self) -> bool {
         self.world.gravity_enabled
+    }
+
+    #[func]
+    fn set_gravity_dir(&mut self, dir: i32) {
+        self.world.set_gravity_dir(dir.clamp(-1, 1) as i8);
+    }
+
+    #[func]
+    fn get_gravity_dir(&self) -> i32 {
+        self.world.gravity_dir as i32
+    }
+
+    #[func]
+    fn set_border_mode(&mut self, mode: i32) {
+        self.world.set_border_mode(mode.clamp(0, 2) as u8);
+    }
+
+    #[func]
+    fn get_border_mode(&self) -> i32 {
+        self.world.border_mode as i32
+    }
+
+    #[func]
+    fn set_ambient_temp(&mut self, t: f32) {
+        self.world.set_ambient_temp(t);
+    }
+
+    #[func]
+    fn get_ambient_temp(&self) -> f32 {
+        self.world.ambient_temp
+    }
+
+    #[func]
+    fn set_logic_dir(&mut self, dir: i32) {
+        self.world.set_logic_dir(dir.clamp(0, 3) as u8);
+    }
+
+    #[func]
+    fn get_logic_dir(&self) -> i32 {
+        self.world.logic_dir as i32
+    }
+
+    #[func]
+    fn toggle_switch_at(&mut self, x: i32, y: i32) -> bool {
+        self.world.toggle_switch_at(x, y)
+    }
+
+    #[func]
+    fn generate_map(&mut self, kind: GString, seed: i64) {
+        self.world.generate_map(&kind.to_string(), seed.max(0) as u64);
+    }
+
+    #[func]
+    fn serialize_map(&self) -> PackedByteArray {
+        PackedByteArray::from(self.world.serialize_map().as_slice())
+    }
+
+    #[func]
+    fn deserialize_map(&mut self, data: PackedByteArray) -> bool {
+        let slice = data.as_slice();
+        self.world.deserialize_map(slice)
     }
 
     #[func]

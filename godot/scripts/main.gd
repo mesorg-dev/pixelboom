@@ -1,17 +1,22 @@
 extends Control
 
-const SIM_WIDTH := 320
-const SIM_HEIGHT := 180
+var sim_width: int = 320
+var sim_height: int = 180
 const SETTINGS_PATH := "user://settings.cfg"
+const MAPS_DIR := "user://maps"
 
 enum ToolMode { DRAW, LINE, RECT, FILL, ERASE, IGNITE, EXPLODE, PICK, PAN }
 
 const SPEED_STEPS := [0.1, 0.25, 0.5, 1.0, 2.0]
 const SPEED_LABELS := ["0.1x", "0.25x", "0.5x", "1x", "2x"]
 const UI_SCALE_LABELS := ["M", "L", "XL"]
+const LOGIC_DIR_LABELS := ["►", "▼", "◄", "▲"]
+const MAP_SIZES := [Vector2i(240, 135), Vector2i(320, 180), Vector2i(420, 236), Vector2i(480, 270)]
+const BORDER_LABELS := ["Стены", "Слив", "Петля"]
+const GRAV_LABELS := ["Вверх ↑", "Нет 0", "Вниз ↓"]
 
-const CATEGORY_TABS := ["Все", "Взрывчатка", "Твёрдые", "Жидкости", "Сыпучие", "Огонь/Ток", "Особые"]
-const CATEGORY_ORDER := ["Взрывчатка", "Твёрдые", "Жидкости", "Сыпучие", "Огонь/Ток", "Особые"]
+const CATEGORY_TABS := ["Все", "Взрывчатка", "Металлы", "Логика", "Твёрдые", "Жидкости", "Сыпучие", "Огонь/Ток", "Особые"]
+const CATEGORY_ORDER := ["Взрывчатка", "Металлы", "Логика", "Твёрдые", "Жидкости", "Сыпучие", "Огонь/Ток", "Особые"]
 
 var sim: PixelSim
 var image: Image
@@ -49,7 +54,17 @@ var drawer_open: bool = false
 
 # Camera zoom & pan state (1x..8x!)
 var cam_zoom: float = 1.0
-var cam_center: Vector2 = Vector2(SIM_WIDTH * 0.5, SIM_HEIGHT * 0.5)
+var cam_center: Vector2 = Vector2(160.0, 90.0)
+var logic_dir: int = 0
+var border_mode: int = 0
+var grav_dir: int = 1
+var ambient_temp: float = 22.0
+var size_buttons: Dictionary = {}
+var border_buttons: Dictionary = {}
+var grav_buttons: Dictionary = {}
+var btn_logic_dir: Button
+var lbl_ambient: Label
+var slider_ambient: HSlider
 const MIN_ZOOM := 1.0
 const MAX_ZOOM := 8.0
 
@@ -131,7 +146,11 @@ func _ready() -> void:
 
 	sim = PixelSim.new()
 	add_child(sim)
-	sim.init_world(SIM_WIDTH, SIM_HEIGHT)
+	sim.init_world(sim_width, sim_height)
+	sim.set_border_mode(border_mode)
+	sim.set_gravity_dir(grav_dir)
+	sim.set_ambient_temp(ambient_temp)
+	sim.set_logic_dir(logic_dir)
 
 	var raw_json: String = sim.get_elements_json()
 	var parsed = JSON.parse_string(raw_json)
@@ -141,7 +160,7 @@ func _ready() -> void:
 			elem_by_id[int(item["id"])] = item
 
 	var bytes: PackedByteArray = sim.render_rgba(false)
-	image = Image.create_from_data(SIM_WIDTH, SIM_HEIGHT, false, Image.FORMAT_RGBA8, bytes)
+	image = Image.create_from_data(sim_width, sim_height, false, Image.FORMAT_RGBA8, bytes)
 	texture = ImageTexture.create_from_image(image)
 
 	_rebuild_ui()
@@ -150,7 +169,7 @@ func _ready() -> void:
 	sim.load_preset("bunker")
 	_select_element(selected_elem)
 	_refresh_canvas()
-	_show_toast("Щипок двумя пальцами — зум и обзор! В «Ещё»: Салют, Чайник, Погода, Азот")
+	_show_toast("Новое: Сплавы металлов, Логика (И/ИЛИ/НЕ/XOR) и Настройка карты в «Ещё»!")
 
 func _on_viewport_resized() -> void:
 	_apply_safe_area()
@@ -449,6 +468,12 @@ func _rebuild_ui() -> void:
 		tabs_row.add_child(tb)
 		category_buttons[cat_name] = tb
 
+	btn_logic_dir = _make_btn("Вых: %s" % str(LOGIC_DIR_LABELS[logic_dir]), "Направление выхода логических нод [O]", m)
+	btn_logic_dir.custom_minimum_size = Vector2(0, int(m["tab_h"]))
+	btn_logic_dir.add_theme_font_size_override("font_size", int(m["font_sm"]))
+	btn_logic_dir.pressed.connect(_cycle_logic_dir)
+	tabs_outer.add_child(btn_logic_dir)
+
 	lbl_status = Label.new()
 	lbl_status.add_theme_font_size_override("font_size", int(m["font_sm"]))
 	lbl_status.add_theme_color_override("font_color", Color(0.78, 0.86, 0.96))
@@ -612,6 +637,8 @@ func _build_drawer(m: Dictionary) -> void:
 	dv.add_child(row_presets)
 
 	for p in [
+		["Литейня", "foundry", "Плавление и сплавы: Бронза, Латунь, Сталь, Электрум [9]"],
+		["Логика", "logic", "Тумблеры, И/ИЛИ/НЕ/XOR, Диод, Триггер, Лампы [N]"],
 		["Салют", "fireworks", "Батарея, цветные ракеты и финал TNT [6]"],
 		["Чайник", "kettle", "Металлический чайник на углях — кипение и пар! [5]"],
 		["Бункер", "bunker", "Бункер с порохом, C4, нитро и фитилём [1]"],
@@ -625,7 +652,11 @@ func _build_drawer(m: Dictionary) -> void:
 		var preset_id: String = str(p[1])
 		var preset_lbl: String = str(p[0])
 		var b := _make_btn(preset_lbl, str(p[2]), m)
-		if preset_id == "fireworks":
+		if preset_id == "foundry":
+			_apply_accent_btn_style(b, Color(0.38, 0.24, 0.08), Color(0.96, 0.68, 0.24), m)
+		elif preset_id == "logic":
+			_apply_accent_btn_style(b, Color(0.12, 0.24, 0.44), Color(0.36, 0.84, 1.0), m)
+		elif preset_id == "fireworks":
 			_apply_accent_btn_style(b, Color(0.36, 0.14, 0.30), Color(0.92, 0.42, 0.72), m)
 		elif preset_id == "kettle" or preset_id == "cryo":
 			_apply_accent_btn_style(b, Color(0.14, 0.28, 0.44), Color(0.42, 0.78, 1.0), m)
@@ -636,6 +667,111 @@ func _build_drawer(m: Dictionary) -> void:
 			_set_drawer_open(false)
 		)
 		row_presets.add_child(b)
+
+	# --- Custom Map Configuration ---
+	dv.add_child(_make_section_label("Настройка карты: размер, края, гравитация", m))
+	size_buttons.clear()
+	border_buttons.clear()
+	grav_buttons.clear()
+
+	var row_sizes := HFlowContainer.new()
+	row_sizes.add_theme_constant_override("h_separation", int(m["sep"]))
+	row_sizes.add_theme_constant_override("v_separation", int(m["sep"]))
+	dv.add_child(row_sizes)
+	for sz in MAP_SIZES:
+		var s: Vector2i = sz
+		var key := "%dx%d" % [s.x, s.y]
+		var sb := _make_toggle_btn(key, "Размер сетки карты", s.x == sim_width and s.y == sim_height, m)
+		sb.pressed.connect(func(): _change_map_size(s.x, s.y))
+		row_sizes.add_child(sb)
+		size_buttons[key] = sb
+
+	var row_world := HFlowContainer.new()
+	row_world.add_theme_constant_override("h_separation", int(m["sep"]))
+	row_world.add_theme_constant_override("v_separation", int(m["sep"]))
+	dv.add_child(row_world)
+	for bi in range(BORDER_LABELS.size()):
+		var b_idx: int = bi
+		var bb := _make_toggle_btn(str(BORDER_LABELS[b_idx]), "Поведение границ карты", b_idx == border_mode, m)
+		bb.pressed.connect(func(): _set_border_mode(b_idx))
+		row_world.add_child(bb)
+		border_buttons[b_idx] = bb
+
+	for gi in range(3):
+		var g_dir: int = gi - 1 # -1=Up, 0=Zero, 1=Down
+		var gb := _make_toggle_btn(str(GRAV_LABELS[gi]), "Направление гравитации", g_dir == grav_dir, m)
+		gb.pressed.connect(func(): _set_gravity_dir(g_dir))
+		row_world.add_child(gb)
+		grav_buttons[g_dir] = gb
+
+	var amb_row := HBoxContainer.new()
+	amb_row.add_theme_constant_override("separation", int(m["sep"]))
+	dv.add_child(amb_row)
+
+	lbl_ambient = Label.new()
+	lbl_ambient.text = "Среда: %d°C" % int(round(ambient_temp))
+	lbl_ambient.custom_minimum_size = Vector2(96, 0)
+	lbl_ambient.add_theme_font_size_override("font_size", int(m["font_sm"]))
+	lbl_ambient.add_theme_color_override("font_color", Color(0.86, 0.92, 1.0))
+	amb_row.add_child(lbl_ambient)
+
+	slider_ambient = HSlider.new()
+	slider_ambient.min_value = -100.0
+	slider_ambient.max_value = 150.0
+	slider_ambient.step = 5.0
+	slider_ambient.value = ambient_temp
+	slider_ambient.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	slider_ambient.custom_minimum_size = Vector2(120, int(m["btn_h"]))
+	_style_slider(slider_ambient, m)
+	slider_ambient.value_changed.connect(func(v: float):
+		ambient_temp = v
+		sim.set_ambient_temp(v)
+		lbl_ambient.text = "Среда: %d°C" % int(round(v))
+	)
+	amb_row.add_child(slider_ambient)
+
+	var btn_amb_reset := _make_btn("22°C", "Сбросить температуру среды", m)
+	btn_amb_reset.pressed.connect(func(): slider_ambient.value = 22.0)
+	amb_row.add_child(btn_amb_reset)
+
+	dv.add_child(_make_section_label("Генератор и слоты сохранения карт", m))
+	var row_gen := HFlowContainer.new()
+	row_gen.add_theme_constant_override("h_separation", int(m["sep"]))
+	row_gen.add_theme_constant_override("v_separation", int(m["sep"]))
+	dv.add_child(row_gen)
+	for g in [
+		["Горы и руда", "hills"],
+		["Пещеры", "caves"],
+		["Платформы", "platforms"],
+		["Пустая", "empty"],
+	]:
+		var g_kind: String = str(g[1])
+		var g_lbl: String = str(g[0])
+		var gb := _make_btn(g_lbl, "Сгенерировать случайную карту", m)
+		gb.pressed.connect(func():
+			_record_undo()
+			sim.generate_map(g_kind, int(rng.randi()))
+			_refresh_canvas()
+			_show_toast("Карта: %s" % g_lbl)
+			_set_drawer_open(false)
+		)
+		row_gen.add_child(gb)
+
+	var row_slots := HFlowContainer.new()
+	row_slots.add_theme_constant_override("h_separation", int(m["sep"]))
+	row_slots.add_theme_constant_override("v_separation", int(m["sep"]))
+	dv.add_child(row_slots)
+	for slot in [1, 2, 3]:
+		var slot_n: int = slot
+		var bs := _make_btn("Сохр. #%d" % slot_n, "Сохранить карту в память", m)
+		bs.pressed.connect(func(): _save_map_slot(slot_n))
+		row_slots.add_child(bs)
+		var bl := _make_btn("Загр. #%d" % slot_n, "Загрузить карту из памяти", m)
+		bl.pressed.connect(func():
+			_load_map_slot(slot_n)
+			_set_drawer_open(false)
+		)
+		row_slots.add_child(bl)
 
 	# Undo/Redo + Snapshot + UI scale
 	dv.add_child(_make_section_label("История, снимок и размер UI", m))
@@ -841,37 +977,37 @@ func _get_base_fit_scale() -> float:
 	var sz: Vector2 = canvas_holder.size
 	if sz.x <= 0.0 or sz.y <= 0.0:
 		return 1.0
-	return minf(sz.x / float(SIM_WIDTH), sz.y / float(SIM_HEIGHT))
+	return minf(sz.x / float(sim_width), sz.y / float(sim_height))
 
 func _clamp_camera() -> void:
 	cam_zoom = clampf(cam_zoom, MIN_ZOOM, MAX_ZOOM)
 	if cam_zoom <= 1.001:
 		cam_zoom = 1.0
-		cam_center = Vector2(SIM_WIDTH * 0.5, SIM_HEIGHT * 0.5)
+		cam_center = Vector2(sim_width * 0.5, sim_height * 0.5)
 		return
-	var sz: Vector2 = canvas_holder.size if canvas_holder != null else Vector2(SIM_WIDTH, SIM_HEIGHT)
+	var sz: Vector2 = canvas_holder.size if canvas_holder != null else Vector2(sim_width, sim_height)
 	var px_scale: float = _get_base_fit_scale() * cam_zoom
 	if px_scale <= 0.0:
 		return
 	var half_vis_w: float = (sz.x * 0.5) / px_scale
 	var half_vis_h: float = (sz.y * 0.5) / px_scale
-	if half_vis_w >= SIM_WIDTH * 0.5:
-		cam_center.x = SIM_WIDTH * 0.5
+	if half_vis_w >= sim_width * 0.5:
+		cam_center.x = sim_width * 0.5
 	else:
-		cam_center.x = clampf(cam_center.x, half_vis_w, float(SIM_WIDTH) - half_vis_w)
-	if half_vis_h >= SIM_HEIGHT * 0.5:
-		cam_center.y = SIM_HEIGHT * 0.5
+		cam_center.x = clampf(cam_center.x, half_vis_w, float(sim_width) - half_vis_w)
+	if half_vis_h >= sim_height * 0.5:
+		cam_center.y = sim_height * 0.5
 	else:
-		cam_center.y = clampf(cam_center.y, half_vis_h, float(SIM_HEIGHT) - half_vis_h)
+		cam_center.y = clampf(cam_center.y, half_vis_h, float(sim_height) - half_vis_h)
 
 func _get_image_rect() -> Rect2:
 	if canvas_holder == null:
-		return Rect2(0, 0, SIM_WIDTH, SIM_HEIGHT)
+		return Rect2(0, 0, sim_width, sim_height)
 	var sz: Vector2 = canvas_holder.size
 	if sz.x <= 0.0 or sz.y <= 0.0:
-		return Rect2(0, 0, SIM_WIDTH, SIM_HEIGHT)
+		return Rect2(0, 0, sim_width, sim_height)
 	var s: float = _get_base_fit_scale() * cam_zoom
-	var draw_size := Vector2(SIM_WIDTH * s, SIM_HEIGHT * s)
+	var draw_size := Vector2(sim_width * s, sim_height * s)
 	var screen_origin: Vector2 = sz * 0.5 - cam_center * s
 	return Rect2(screen_origin, draw_size)
 
@@ -899,7 +1035,7 @@ func _zoom_around_screen_point(target_zoom: float, holder_pos: Vector2) -> void:
 
 func _reset_zoom() -> void:
 	cam_zoom = 1.0
-	cam_center = Vector2(SIM_WIDTH * 0.5, SIM_HEIGHT * 0.5)
+	cam_center = Vector2(sim_width * 0.5, sim_height * 0.5)
 	_update_canvas_transform()
 	_show_toast("Зум сброшен: 1x")
 
@@ -917,9 +1053,9 @@ func _screen_to_grid(holder_pos: Vector2) -> Vector2i:
 	var rect: Rect2 = _get_image_rect()
 	if rect.size.x <= 0.0 or rect.size.y <= 0.0:
 		return Vector2i(-1, -1)
-	var gx: int = int(floor((holder_pos.x - rect.position.x) / rect.size.x * SIM_WIDTH))
-	var gy: int = int(floor((holder_pos.y - rect.position.y) / rect.size.y * SIM_HEIGHT))
-	if gx < 0 or gy < 0 or gx >= SIM_WIDTH or gy >= SIM_HEIGHT:
+	var gx: int = int(floor((holder_pos.x - rect.position.x) / rect.size.x * sim_width))
+	var gy: int = int(floor((holder_pos.y - rect.position.y) / rect.size.y * sim_height))
+	if gx < 0 or gy < 0 or gx >= sim_width or gy >= sim_height:
 		return Vector2i(-1, -1)
 	return Vector2i(gx, gy)
 
@@ -1189,6 +1325,91 @@ func _toggle_shape() -> void:
 	btn_shape.text = "●" if brush_shape == 0 else "■"
 	cursor_overlay.queue_redraw()
 
+func _cycle_logic_dir() -> void:
+	logic_dir = (logic_dir + 1) % 4
+	sim.set_logic_dir(logic_dir)
+	if btn_logic_dir != null:
+		btn_logic_dir.text = "Вых: %s" % str(LOGIC_DIR_LABELS[logic_dir])
+	_show_toast("Выход новых нод: %s" % str(LOGIC_DIR_LABELS[logic_dir]))
+
+func _recreate_texture() -> void:
+	var bytes: PackedByteArray = sim.render_rgba(heat_view)
+	image = Image.create_from_data(sim_width, sim_height, false, Image.FORMAT_RGBA8, bytes)
+	texture = ImageTexture.create_from_image(image)
+	if canvas_rect != null:
+		canvas_rect.texture = texture
+	_reset_zoom()
+
+func _change_map_size(w: int, h: int) -> void:
+	sim_width = w
+	sim_height = h
+	sim.init_world(w, h)
+	sim.set_border_mode(border_mode)
+	sim.set_gravity_dir(grav_dir)
+	sim.set_ambient_temp(ambient_temp)
+	sim.set_logic_dir(logic_dir)
+	_recreate_texture()
+	var m := _m()
+	var cur_key := "%dx%d" % [w, h]
+	for k in size_buttons.keys():
+		_apply_simple_btn_style(size_buttons[k], k == cur_key, m)
+	_update_undo_ui()
+	_show_toast("Новый размер карты: %dx%d" % [w, h])
+
+func _set_border_mode(mode: int) -> void:
+	border_mode = mode
+	sim.set_border_mode(mode)
+	var m := _m()
+	for k in border_buttons.keys():
+		_apply_simple_btn_style(border_buttons[k], int(k) == mode, m)
+	_show_toast("Границы: %s" % str(BORDER_LABELS[mode]))
+
+func _set_gravity_dir(dir: int) -> void:
+	grav_dir = dir
+	sim.set_gravity_dir(dir)
+	var m := _m()
+	for k in grav_buttons.keys():
+		_apply_simple_btn_style(grav_buttons[k], int(k) == dir, m)
+	if btn_gravity != null:
+		_apply_simple_btn_style(btn_gravity, dir != 0, m)
+	_show_toast("Гравитация: %s" % str(GRAV_LABELS[dir + 1]))
+
+func _save_map_slot(slot: int) -> void:
+	DirAccess.make_dir_recursive_absolute(ProjectSettings.globalize_path(MAPS_DIR))
+	var path := "%s/slot_%d.pbm" % [MAPS_DIR, slot]
+	var bytes: PackedByteArray = sim.serialize_map()
+	var f := FileAccess.open(path, FileAccess.WRITE)
+	if f == null:
+		_show_toast("Ошибка записи карты #%d" % slot)
+		return
+	f.store_buffer(bytes)
+	f.close()
+	_show_toast("Карта сохранена в слот #%d (%.1f КБ)" % [slot, bytes.size() / 1024.0])
+
+func _load_map_slot(slot: int) -> void:
+	var path := "%s/slot_%d.pbm" % [MAPS_DIR, slot]
+	if not FileAccess.file_exists(path):
+		_show_toast("Слот #%d пуст — сначала сохрани карту" % slot)
+		return
+	var f := FileAccess.open(path, FileAccess.READ)
+	if f == null:
+		_show_toast("Ошибка чтения слота #%d" % slot)
+		return
+	var bytes := f.get_buffer(f.get_length())
+	f.close()
+	if sim.deserialize_map(bytes):
+		sim_width = sim.get_width()
+		sim_height = sim.get_height()
+		border_mode = sim.get_border_mode()
+		grav_dir = sim.get_gravity_dir()
+		ambient_temp = sim.get_ambient_temp()
+		_recreate_texture()
+		if slider_ambient != null:
+			slider_ambient.value = ambient_temp
+		_show_toast("Загружен слот #%d (%dx%d)" % [slot, sim_width, sim_height])
+	else:
+		_show_toast("Повреждённый файл в слоте #%d" % slot)
+
 func _load_preset(preset_id: String, label: String) -> void:
 	_record_undo()
 	if preset_id == "clear":
@@ -1197,6 +1418,10 @@ func _load_preset(preset_id: String, label: String) -> void:
 	else:
 		sim.load_preset(preset_id)
 		match preset_id:
+			"foundry":
+				_show_toast("Литейня: Медь+Олово=Бронза, Медь+Цинк=Латунь, Металл+Уголь=Сталь, Золото+Медь=Электрум!")
+			"logic":
+				_show_toast("Логика: нажми инструментом «Огонь» на красные/зелёные тумблеры!")
 			"kettle":
 				_show_toast("Чайник: жар идёт через металл, вода кипит и пускает пар!")
 			"fireworks":
@@ -1242,7 +1467,11 @@ func _apply_tool_at(gp: Vector2i, prev: Vector2i, is_erase_override: bool) -> vo
 			sim.detonate(gp.x, gp.y, maxi(10, brush_radius * 2 + 8), 1.45)
 			_trigger_haptic(35)
 		ToolMode.IGNITE:
-			sim.ignite(gp.x, gp.y, maxi(2, brush_radius))
+			if prev.x < 0 and sim.toggle_switch_at(gp.x, gp.y):
+				_trigger_haptic(18)
+				_show_toast("Тумблер переключён!")
+			else:
+				sim.ignite(gp.x, gp.y, maxi(2, brush_radius))
 		ToolMode.FILL:
 			var count: int = sim.flood_fill(gp.x, gp.y, selected_elem)
 			if count > 0:
@@ -1315,6 +1544,9 @@ func _input(event: InputEvent) -> void:
 			KEY_6: _load_preset("fireworks", "Салют")
 			KEY_7: _load_preset("weather", "Погода")
 			KEY_8: _load_preset("cryo", "Азот")
+			KEY_9: _load_preset("foundry", "Литейня")
+			KEY_N: _load_preset("logic", "Логика")
+			KEY_O: _cycle_logic_dir()
 			KEY_F5: _save_snap()
 			KEY_F9: _load_snap()
 			KEY_BRACKETLEFT: slider_brush.value = maxf(0.0, slider_brush.value - 1.0)
@@ -1640,23 +1872,23 @@ func _process(delta: float) -> void:
 
 func _refresh_canvas() -> void:
 	var bytes: PackedByteArray = sim.render_rgba(heat_view)
-	image.set_data(SIM_WIDTH, SIM_HEIGHT, false, Image.FORMAT_RGBA8, bytes)
+	image.set_data(sim_width, sim_height, false, Image.FORMAT_RGBA8, bytes)
 	texture.update(image)
 
 func _draw_cursor_overlay() -> void:
 	var rect: Rect2 = _get_image_rect()
 	cursor_overlay.draw_rect(rect.grow(1.0), Color(0.26, 0.32, 0.44, 0.9), false, 1.5)
 
-	var px: float = rect.size.x / float(SIM_WIDTH)
-	var py: float = rect.size.y / float(SIM_HEIGHT)
+	var px: float = rect.size.x / float(sim_width)
+	var py: float = rect.size.y / float(sim_height)
 
 	# Crisp subtle pixel grid when zoomed in close (>= 3.0x)!
 	if show_grid and cam_zoom >= 3.0 and px >= 8.0:
 		var holder_sz: Vector2 = canvas_holder.size
 		var gx0: int = maxi(0, int(floor(-rect.position.x / px)))
-		var gx1: int = mini(SIM_WIDTH, int(ceil((holder_sz.x - rect.position.x) / px)))
+		var gx1: int = mini(sim_width, int(ceil((holder_sz.x - rect.position.x) / px)))
 		var gy0: int = maxi(0, int(floor(-rect.position.y / py)))
-		var gy1: int = mini(SIM_HEIGHT, int(ceil((holder_sz.y - rect.position.y) / py)))
+		var gy1: int = mini(sim_height, int(ceil((holder_sz.y - rect.position.y) / py)))
 		var grid_col := Color(1.0, 1.0, 1.0, 0.07)
 		for gx in range(gx0, gx1 + 1):
 			var lx: float = rect.position.x + float(gx) * px

@@ -37,10 +37,35 @@ pub enum Element {
     Napalm = 33,
     Mercury = 34,
     Cloud = 35,
+    Copper = 36,
+    Tin = 37,
+    Zinc = 38,
+    Gold = 39,
+    Bronze = 40,
+    Brass = 41,
+    Steel = 42,
+    Electrum = 43,
+    MoltenCopper = 44,
+    MoltenTin = 45,
+    MoltenZinc = 46,
+    MoltenGold = 47,
+    MoltenBronze = 48,
+    MoltenBrass = 49,
+    MoltenSteel = 50,
+    MoltenElectrum = 51,
+    Wire = 52,
+    Switch = 53,
+    Lamp = 54,
+    NodeAnd = 55,
+    NodeOr = 56,
+    NodeNot = 57,
+    NodeXor = 58,
+    NodeDiode = 59,
+    NodeLatch = 60,
 }
 
 impl Element {
-    pub const COUNT: usize = 36;
+    pub const COUNT: usize = 61;
 
     #[inline]
     pub fn from_u8(v: u8) -> Self {
@@ -99,11 +124,125 @@ impl Element {
             self,
             Element::Metal
                 | Element::MoltenMetal
+                | Element::Copper
+                | Element::Tin
+                | Element::Zinc
+                | Element::Gold
+                | Element::Bronze
+                | Element::Brass
+                | Element::Steel
+                | Element::Electrum
+                | Element::MoltenCopper
+                | Element::MoltenTin
+                | Element::MoltenZinc
+                | Element::MoltenGold
+                | Element::MoltenBronze
+                | Element::MoltenBrass
+                | Element::MoltenSteel
+                | Element::MoltenElectrum
                 | Element::Water
                 | Element::SaltWater
                 | Element::Mercury
                 | Element::Battery
+                | Element::Wire
+                | Element::Lamp
         )
+    }
+
+    #[inline]
+    pub fn is_logic_conductor(self) -> bool {
+        matches!(
+            self,
+            Element::Wire
+                | Element::Metal
+                | Element::Copper
+                | Element::Tin
+                | Element::Zinc
+                | Element::Gold
+                | Element::Bronze
+                | Element::Brass
+                | Element::Steel
+                | Element::Electrum
+                | Element::Mercury
+                | Element::SaltWater
+                | Element::Lamp
+        )
+    }
+
+    #[inline]
+    pub fn is_logic_node(self) -> bool {
+        matches!(
+            self,
+            Element::NodeAnd
+                | Element::NodeOr
+                | Element::NodeNot
+                | Element::NodeXor
+                | Element::NodeDiode
+                | Element::NodeLatch
+        )
+    }
+
+    #[inline]
+    pub fn is_molten_metal(self) -> bool {
+        matches!(
+            self,
+            Element::MoltenMetal
+                | Element::MoltenCopper
+                | Element::MoltenTin
+                | Element::MoltenZinc
+                | Element::MoltenGold
+                | Element::MoltenBronze
+                | Element::MoltenBrass
+                | Element::MoltenSteel
+                | Element::MoltenElectrum
+        )
+    }
+
+    /// Returns `(molten_element, melt_temp_c)` for meltable solid metals/alloys.
+    #[inline]
+    pub fn molten_form(self) -> Option<(Element, f32)> {
+        match self {
+            Element::Metal => Some((Element::MoltenMetal, 1350.0)),
+            Element::Copper => Some((Element::MoltenCopper, 1085.0)),
+            Element::Tin => Some((Element::MoltenTin, 232.0)),
+            Element::Zinc => Some((Element::MoltenZinc, 420.0)),
+            Element::Gold => Some((Element::MoltenGold, 1064.0)),
+            Element::Bronze => Some((Element::MoltenBronze, 950.0)),
+            Element::Brass => Some((Element::MoltenBrass, 900.0)),
+            Element::Steel => Some((Element::MoltenSteel, 1500.0)),
+            Element::Electrum => Some((Element::MoltenElectrum, 1020.0)),
+            _ => None,
+        }
+    }
+
+    /// Returns `(solid_element, freeze_temp_c)` for molten metals/alloys.
+    #[inline]
+    pub fn solid_form(self) -> Option<(Element, f32)> {
+        match self {
+            Element::MoltenMetal => Some((Element::Metal, 1050.0)),
+            Element::MoltenCopper => Some((Element::Copper, 900.0)),
+            Element::MoltenTin => Some((Element::Tin, 200.0)),
+            Element::MoltenZinc => Some((Element::Zinc, 380.0)),
+            Element::MoltenGold => Some((Element::Gold, 900.0)),
+            Element::MoltenBronze => Some((Element::Bronze, 820.0)),
+            Element::MoltenBrass => Some((Element::Brass, 780.0)),
+            Element::MoltenSteel => Some((Element::Steel, 1280.0)),
+            Element::MoltenElectrum => Some((Element::Electrum, 880.0)),
+            _ => None,
+        }
+    }
+
+    /// Symmetric alloy smelting recipes between molten metals (and coal for steel!).
+    #[inline]
+    pub fn alloy_with(self, other: Element) -> Option<Element> {
+        use Element::*;
+        match (self, other) {
+            (MoltenCopper, MoltenTin) | (MoltenTin, MoltenCopper) => Some(MoltenBronze),
+            (MoltenCopper, MoltenZinc) | (MoltenZinc, MoltenCopper) => Some(MoltenBrass),
+            (MoltenMetal, Coal) | (Coal, MoltenMetal) => Some(MoltenSteel),
+            (MoltenGold, MoltenCopper) | (MoltenCopper, MoltenGold) => Some(MoltenElectrum),
+            _ => None,
+        }
     }
 
     #[inline]
@@ -115,14 +254,19 @@ impl Element {
     pub fn is_acid_proof(self) -> bool {
         matches!(
             self,
-            Element::Empty | Element::Acid | Element::Glass | Element::Clone | Element::Void
+            Element::Empty
+                | Element::Acid
+                | Element::Glass
+                | Element::Gold
+                | Element::Clone
+                | Element::Void
         )
     }
 
     #[inline]
     #[allow(dead_code)]
     pub fn is_hot_source(self) -> bool {
-        matches!(self, Element::Fire | Element::Lava | Element::Thermite | Element::MoltenMetal)
+        matches!(self, Element::Fire | Element::Lava | Element::Thermite) || self.is_molten_metal()
     }
 }
 
@@ -232,7 +376,7 @@ pub const ELEMENTS: [ElementMeta; Element::COUNT] = [
         id: 5,
         key: "metal",
         name: "Металл",
-        category: "Твёрдые",
+        category: "Металлы",
         color: [152, 166, 182],
         color_jitter: 12,
         kind: ElementKind::Solid,
@@ -240,14 +384,14 @@ pub const ELEMENTS: [ElementMeta; Element::COUNT] = [
         blast_resistance: 0.88,
         acid_resistance: 65,
         default_temp: 22.0,
-        description: "Проводит искры (ток) и тепло, плавится от термита",
+        description: "Железо: плавится в расплав, с углём даёт Сталь!",
         palette_visible: true,
     },
     ElementMeta {
         id: 6,
         key: "rust",
         name: "Ржавчина",
-        category: "Твёрдые",
+        category: "Металлы",
         color: [148, 72, 42],
         color_jitter: 20,
         kind: ElementKind::Powder,
@@ -691,6 +835,383 @@ pub const ELEMENTS: [ElementMeta; Element::COUNT] = [
         acid_resistance: 255,
         default_temp: 10.0,
         description: "Небесное облако: идёт дождь, от тока бьёт молнией!",
+        palette_visible: true,
+    },
+    // --- Metals & Alloys (36..=51) ---
+    ElementMeta {
+        id: 36,
+        key: "copper",
+        name: "Медь",
+        category: "Металлы",
+        color: [198, 118, 68],
+        color_jitter: 14,
+        kind: ElementKind::Solid,
+        density: 122,
+        blast_resistance: 0.84,
+        acid_resistance: 75,
+        default_temp: 22.0,
+        description: "Отлично проводит тепло и ток. +Олово=Бронза, +Цинк=Латунь, +Золото=Электрум",
+        palette_visible: true,
+    },
+    ElementMeta {
+        id: 37,
+        key: "tin",
+        name: "Олово",
+        category: "Металлы",
+        color: [194, 202, 206],
+        color_jitter: 10,
+        kind: ElementKind::Solid,
+        density: 112,
+        blast_resistance: 0.56,
+        acid_resistance: 55,
+        default_temp: 22.0,
+        description: "Легко плавится (232°C)! Сплав с медью даёт Бронзу",
+        palette_visible: true,
+    },
+    ElementMeta {
+        id: 38,
+        key: "zinc",
+        name: "Цинк",
+        category: "Металлы",
+        color: [148, 168, 186],
+        color_jitter: 12,
+        kind: ElementKind::Solid,
+        density: 114,
+        blast_resistance: 0.62,
+        acid_resistance: 48,
+        default_temp: 22.0,
+        description: "Плавится при 420°C. Сплав с медью даёт Латунь",
+        palette_visible: true,
+    },
+    ElementMeta {
+        id: 39,
+        key: "gold",
+        name: "Золото",
+        category: "Металлы",
+        color: [242, 200, 56],
+        color_jitter: 14,
+        kind: ElementKind::Solid,
+        density: 132,
+        blast_resistance: 0.78,
+        acid_resistance: 255,
+        default_temp: 22.0,
+        description: "Не боится кислоты! С медью плавится в сверхпроводящий Электрум",
+        palette_visible: true,
+    },
+    ElementMeta {
+        id: 40,
+        key: "bronze",
+        name: "Бронза",
+        category: "Металлы",
+        color: [188, 134, 62],
+        color_jitter: 12,
+        kind: ElementKind::Solid,
+        density: 126,
+        blast_resistance: 0.90,
+        acid_resistance: 110,
+        default_temp: 22.0,
+        description: "Сплав меди и олова. Стойкий к кислоте и ржавчине",
+        palette_visible: true,
+    },
+    ElementMeta {
+        id: 41,
+        key: "brass",
+        name: "Латунь",
+        category: "Металлы",
+        color: [222, 186, 86],
+        color_jitter: 12,
+        kind: ElementKind::Solid,
+        density: 124,
+        blast_resistance: 0.87,
+        acid_resistance: 92,
+        default_temp: 22.0,
+        description: "Сплав меди и цинка. Отлично проводит тепло и ток",
+        palette_visible: true,
+    },
+    ElementMeta {
+        id: 42,
+        key: "steel",
+        name: "Сталь",
+        category: "Металлы",
+        color: [108, 122, 142],
+        color_jitter: 10,
+        kind: ElementKind::Solid,
+        density: 130,
+        blast_resistance: 0.96,
+        acid_resistance: 130,
+        default_temp: 22.0,
+        description: "Сверхпрочный сплав металла с углём! Выдерживает мощные взрывы",
+        palette_visible: true,
+    },
+    ElementMeta {
+        id: 43,
+        key: "electrum",
+        name: "Электрум",
+        category: "Металлы",
+        color: [244, 232, 138],
+        color_jitter: 12,
+        kind: ElementKind::Solid,
+        density: 130,
+        blast_resistance: 0.84,
+        acid_resistance: 195,
+        default_temp: 22.0,
+        description: "Сплав золота и меди. Идеальный проводник для схем и логики!",
+        palette_visible: true,
+    },
+    ElementMeta {
+        id: 44,
+        key: "molten_copper",
+        name: "Р. медь",
+        category: "Металлы",
+        color: [255, 138, 46],
+        color_jitter: 18,
+        kind: ElementKind::Liquid,
+        density: 78,
+        blast_resistance: 0.3,
+        acid_resistance: 100,
+        default_temp: 1260.0,
+        description: "Расплавленная медь",
+        palette_visible: false,
+    },
+    ElementMeta {
+        id: 45,
+        key: "molten_tin",
+        name: "Р. олово",
+        category: "Металлы",
+        color: [212, 220, 228],
+        color_jitter: 14,
+        kind: ElementKind::Liquid,
+        density: 72,
+        blast_resistance: 0.25,
+        acid_resistance: 80,
+        default_temp: 340.0,
+        description: "Расплавленное олово",
+        palette_visible: false,
+    },
+    ElementMeta {
+        id: 46,
+        key: "molten_zinc",
+        name: "Р. цинк",
+        category: "Металлы",
+        color: [176, 198, 218],
+        color_jitter: 14,
+        kind: ElementKind::Liquid,
+        density: 73,
+        blast_resistance: 0.26,
+        acid_resistance: 75,
+        default_temp: 520.0,
+        description: "Расплавленный цинк",
+        palette_visible: false,
+    },
+    ElementMeta {
+        id: 47,
+        key: "molten_gold",
+        name: "Р. золото",
+        category: "Металлы",
+        color: [255, 222, 72],
+        color_jitter: 18,
+        kind: ElementKind::Liquid,
+        density: 92,
+        blast_resistance: 0.32,
+        acid_resistance: 255,
+        default_temp: 1220.0,
+        description: "Расплавленное золото",
+        palette_visible: false,
+    },
+    ElementMeta {
+        id: 48,
+        key: "molten_bronze",
+        name: "Р. бронза",
+        category: "Металлы",
+        color: [248, 174, 58],
+        color_jitter: 18,
+        kind: ElementKind::Liquid,
+        density: 80,
+        blast_resistance: 0.32,
+        acid_resistance: 130,
+        default_temp: 1120.0,
+        description: "Расплавленная бронза (медь + олово)",
+        palette_visible: false,
+    },
+    ElementMeta {
+        id: 49,
+        key: "molten_brass",
+        name: "Р. латунь",
+        category: "Металлы",
+        color: [255, 216, 84],
+        color_jitter: 16,
+        kind: ElementKind::Liquid,
+        density: 79,
+        blast_resistance: 0.31,
+        acid_resistance: 110,
+        default_temp: 1080.0,
+        description: "Расплавленная латунь (медь + цинк)",
+        palette_visible: false,
+    },
+    ElementMeta {
+        id: 50,
+        key: "molten_steel",
+        name: "Р. сталь",
+        category: "Металлы",
+        color: [255, 194, 118],
+        color_jitter: 18,
+        kind: ElementKind::Liquid,
+        density: 86,
+        blast_resistance: 0.4,
+        acid_resistance: 160,
+        default_temp: 1620.0,
+        description: "Расплавленная сталь (металл + уголь)",
+        palette_visible: false,
+    },
+    ElementMeta {
+        id: 51,
+        key: "molten_electrum",
+        name: "Р. электр.",
+        category: "Металлы",
+        color: [255, 246, 152],
+        color_jitter: 16,
+        kind: ElementKind::Liquid,
+        density: 88,
+        blast_resistance: 0.35,
+        acid_resistance: 210,
+        default_temp: 1180.0,
+        description: "Расплавленный электрум (золото + медь)",
+        palette_visible: false,
+    },
+    // --- Electronics & Logic Gates (52..=60) ---
+    ElementMeta {
+        id: 52,
+        key: "wire",
+        name: "Провод",
+        category: "Логика",
+        color: [56, 132, 154],
+        color_jitter: 8,
+        kind: ElementKind::Solid,
+        density: 118,
+        blast_resistance: 0.72,
+        acid_resistance: 180,
+        default_temp: 22.0,
+        description: "Сигнальный провод для логики и электрики (не плавится!)",
+        palette_visible: true,
+    },
+    ElementMeta {
+        id: 53,
+        key: "switch",
+        name: "Тумблер",
+        category: "Логика",
+        color: [168, 52, 64],
+        color_jitter: 6,
+        kind: ElementKind::Solid,
+        density: 120,
+        blast_resistance: 0.85,
+        acid_resistance: 200,
+        default_temp: 22.0,
+        description: "Нажми «Огонь»/«Клик» по тумблеру, чтобы переключить ВКЛ/ВЫКЛ!",
+        palette_visible: true,
+    },
+    ElementMeta {
+        id: 54,
+        key: "lamp",
+        name: "Лампа",
+        category: "Логика",
+        color: [122, 114, 78],
+        color_jitter: 6,
+        kind: ElementKind::Solid,
+        density: 110,
+        blast_resistance: 0.52,
+        acid_resistance: 210,
+        default_temp: 22.0,
+        description: "Ярко светится при подаче сигнала или тока",
+        palette_visible: true,
+    },
+    ElementMeta {
+        id: 55,
+        key: "node_and",
+        name: "И (AND)",
+        category: "Логика",
+        color: [44, 118, 224],
+        color_jitter: 6,
+        kind: ElementKind::Solid,
+        density: 120,
+        blast_resistance: 0.86,
+        acid_resistance: 220,
+        default_temp: 22.0,
+        description: "Логическое И: выход = 1 только если все входы (≥2) включены",
+        palette_visible: true,
+    },
+    ElementMeta {
+        id: 56,
+        key: "node_or",
+        name: "ИЛИ (OR)",
+        category: "Логика",
+        color: [44, 176, 134],
+        color_jitter: 6,
+        kind: ElementKind::Solid,
+        density: 120,
+        blast_resistance: 0.86,
+        acid_resistance: 220,
+        default_temp: 22.0,
+        description: "Логическое ИЛИ: выход = 1 если хотя бы один вход включён",
+        palette_visible: true,
+    },
+    ElementMeta {
+        id: 57,
+        key: "node_not",
+        name: "НЕ (NOT)",
+        category: "Логика",
+        color: [204, 74, 118],
+        color_jitter: 6,
+        kind: ElementKind::Solid,
+        density: 120,
+        blast_resistance: 0.86,
+        acid_resistance: 220,
+        default_temp: 22.0,
+        description: "Инвертор НЕ: выдаёт 1 когда вход выключен, и 0 когда включён",
+        palette_visible: true,
+    },
+    ElementMeta {
+        id: 58,
+        key: "node_xor",
+        name: "XOR",
+        category: "Логика",
+        color: [164, 88, 224],
+        color_jitter: 6,
+        kind: ElementKind::Solid,
+        density: 120,
+        blast_resistance: 0.86,
+        acid_resistance: 220,
+        default_temp: 22.0,
+        description: "Исключающее ИЛИ: выход = 1 при нечётном числе активных входов",
+        palette_visible: true,
+    },
+    ElementMeta {
+        id: 59,
+        key: "node_diode",
+        name: "Диод",
+        category: "Логика",
+        color: [224, 148, 42],
+        color_jitter: 6,
+        kind: ElementKind::Solid,
+        density: 120,
+        blast_resistance: 0.86,
+        acid_resistance: 220,
+        default_temp: 22.0,
+        description: "Пропускает сигнал только в одну сторону (по стрелке)",
+        palette_visible: true,
+    },
+    ElementMeta {
+        id: 60,
+        key: "node_latch",
+        name: "Триггер",
+        category: "Логика",
+        color: [216, 104, 52],
+        color_jitter: 6,
+        kind: ElementKind::Solid,
+        density: 120,
+        blast_resistance: 0.86,
+        acid_resistance: 220,
+        default_temp: 22.0,
+        description: "T-триггер (память): переключает состояние при каждом новом импульсе",
         palette_visible: true,
     },
 ];

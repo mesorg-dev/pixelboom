@@ -37,12 +37,18 @@ impl Cell {
             Element::Thermite => 0,
             Element::Coal => 0,
             Element::Fuse => 0,
-            Element::MoltenMetal => 160 + (variant % 60),
+            _ if elem.is_molten_metal() => 180 + (variant % 60),
             _ => 0,
+        };
+        let norm_variant = match elem {
+            Element::Clone => 0,
+            Element::Switch => variant & !1, // Start OFF (bit 0 = 0)
+            _ if elem.is_logic_node() => variant & 0b0000_0011, // dir bits 0..1, latch bit 2 = 0
+            _ => variant,
         };
         Self {
             elem,
-            variant: if elem == Element::Clone { 0 } else { variant },
+            variant: norm_variant,
             life,
             charge: 0,
             clock: 0,
@@ -88,6 +94,15 @@ pub struct World {
     pub debris: Vec<Debris>,
     pub flashes: Vec<FlashRing>,
     pub gravity_enabled: bool,
+    pub gravity_dir: i8,
+    pub border_mode: u8,
+    pub ambient_temp: f32,
+    pub logic_dir: u8,
+    pub logic_state: Vec<u8>,
+    logic_prev: Vec<u8>,
+    gate_out: Vec<u8>,
+    logic_visit: Vec<u32>,
+    logic_stamp: u32,
     pub active_count: usize,
     pub shake: f32,
     tick: u8,
@@ -113,6 +128,15 @@ impl World {
             debris: Vec::with_capacity(512),
             flashes: Vec::with_capacity(32),
             gravity_enabled: true,
+            gravity_dir: 1,
+            border_mode: 0,
+            ambient_temp: AMBIENT_TEMP,
+            logic_dir: 0,
+            logic_state: vec![0; len],
+            logic_prev: vec![0; len],
+            gate_out: vec![0; len],
+            logic_visit: vec![0; len],
+            logic_stamp: 0,
             active_count: 0,
             shake: 0.0,
             tick: 0,
@@ -161,7 +185,15 @@ impl World {
     #[inline]
     pub fn get(&self, x: i32, y: i32) -> Element {
         if !self.in_bounds(x, y) {
-            return Element::Stone;
+            return match self.border_mode {
+                1 => Element::Empty,
+                2 => {
+                    let wx = x.rem_euclid(self.width as i32) as usize;
+                    let wy = y.rem_euclid(self.height as i32) as usize;
+                    self.cells[self.idx(wx, wy)].elem
+                }
+                _ => Element::Stone,
+            };
         }
         self.cells[self.idx(x as usize, y as usize)].elem
     }
@@ -169,9 +201,26 @@ impl World {
     #[inline]
     pub fn get_temp(&self, x: i32, y: i32) -> f32 {
         if !self.in_bounds(x, y) {
-            return AMBIENT_TEMP;
+            if self.border_mode == 2 {
+                let wx = x.rem_euclid(self.width as i32) as usize;
+                let wy = y.rem_euclid(self.height as i32) as usize;
+                return self.temp[self.idx(wx, wy)];
+            }
+            return self.ambient_temp;
         }
         self.temp[self.idx(x as usize, y as usize)]
+    }
+
+    #[inline]
+    fn make_cell(&mut self, elem: Element) -> Cell {
+        let v = if elem.is_logic_node() {
+            self.logic_dir & 0b11
+        } else {
+            (self.next_rand() & 0xFF) as u8
+        };
+        let mut cell = Cell::new(elem, v);
+        cell.clock = self.tick;
+        cell
     }
 
     pub fn set_cell(&mut self, x: i32, y: i32, elem: Element) {
@@ -179,11 +228,24 @@ impl World {
             return;
         }
         let i = self.idx(x as usize, y as usize);
-        let v = (self.next_rand() & 0xFF) as u8;
-        let mut cell = Cell::new(elem, v);
-        cell.clock = self.tick;
+        let cell = self.make_cell(elem);
         self.cells[i] = cell;
-        self.temp[i] = elem.meta().default_temp;
+        self.temp[i] = if elem == Element::Empty {
+            self.ambient_temp
+        } else {
+            elem.meta().default_temp
+        };
+        self.logic_state[i] = 0;
+        self.logic_prev[i] = 0;
+        self.gate_out[i] = 0;
+    }
+
+    pub fn set_cell_with_dir(&mut self, x: i32, y: i32, elem: Element, dir: u8) {
+        self.set_cell(x, y, elem);
+        if self.in_bounds(x, y) && elem.is_logic_node() {
+            let i = self.idx(x as usize, y as usize);
+            self.cells[i].variant = dir & 0b11;
+        }
     }
 
     pub fn set_cell_if_empty(&mut self, x: i32, y: i32, elem: Element) {
@@ -192,9 +254,7 @@ impl World {
         }
         let i = self.idx(x as usize, y as usize);
         if self.cells[i].elem == Element::Empty {
-            let v = (self.next_rand() & 0xFF) as u8;
-            let mut cell = Cell::new(elem, v);
-            cell.clock = self.tick;
+            let cell = self.make_cell(elem);
             self.cells[i] = cell;
             self.temp[i] = elem.meta().default_temp;
         }
@@ -202,11 +262,320 @@ impl World {
 
     pub fn clear(&mut self) {
         self.cells.fill(Cell::empty());
-        self.temp.fill(AMBIENT_TEMP);
+        self.temp.fill(self.ambient_temp);
+        self.logic_state.fill(0);
+        self.logic_prev.fill(0);
+        self.gate_out.fill(0);
         self.debris.clear();
         self.flashes.clear();
         self.shake = 0.0;
         self.active_count = 0;
+    }
+
+    pub fn set_ambient_temp(&mut self, t: f32) {
+        self.ambient_temp = t.clamp(-180.0, 400.0);
+    }
+
+    pub fn set_border_mode(&mut self, mode: u8) {
+        self.border_mode = mode.min(2);
+    }
+
+    pub fn set_gravity_dir(&mut self, dir: i8) {
+        self.gravity_dir = dir.clamp(-1, 1);
+        self.gravity_enabled = self.gravity_dir != 0;
+    }
+
+    pub fn set_logic_dir(&mut self, dir: u8) {
+        self.logic_dir = dir & 0b11;
+    }
+
+    /// Flood-toggles a contiguous Switch pad ON <-> OFF, returning true if toggled.
+    pub fn toggle_switch_at(&mut self, cx: i32, cy: i32) -> bool {
+        if !self.in_bounds(cx, cy) {
+            return false;
+        }
+        let start_i = self.idx(cx as usize, cy as usize);
+        if self.cells[start_i].elem != Element::Switch {
+            // Check small radius so finger taps on mobile always hit cleanly!
+            let mut found = None;
+            for dy in -2..=2 {
+                for dx in -2..=2 {
+                    let nx = cx + dx;
+                    let ny = cy + dy;
+                    if self.in_bounds(nx, ny) && self.get(nx, ny) == Element::Switch {
+                        found = Some((nx, ny));
+                        break;
+                    }
+                }
+                if found.is_some() {
+                    break;
+                }
+            }
+            if let Some((fx, fy)) = found {
+                return self.toggle_switch_at(fx, fy);
+            }
+            return false;
+        }
+        let target_on = (self.cells[start_i].variant & 1) == 0;
+        let new_bit: u8 = if target_on { 1 } else { 0 };
+        let mut stack = vec![(cx, cy)];
+        self.logic_stamp = self.logic_stamp.wrapping_add(1).max(1);
+        let stamp = self.logic_stamp;
+        self.logic_visit[start_i] = stamp;
+        while let Some((x, y)) = stack.pop() {
+            let i = self.idx(x as usize, y as usize);
+            self.cells[i].variant = (self.cells[i].variant & !1) | new_bit;
+            for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                let nx = x + dx;
+                let ny = y + dy;
+                if !self.in_bounds(nx, ny) {
+                    continue;
+                }
+                let ni = self.idx(nx as usize, ny as usize);
+                if self.logic_visit[ni] != stamp && self.cells[ni].elem == Element::Switch {
+                    self.logic_visit[ni] = stamp;
+                    stack.push((nx, ny));
+                }
+            }
+        }
+        true
+    }
+
+    pub fn generate_map(&mut self, kind: &str, seed: u64) {
+        self.clear();
+        self.rng_state = seed.max(0x9E37_79B9_7F4A_7C15);
+        let w = self.width as i32;
+        let h = self.height as i32;
+
+        match kind {
+            "empty" => {}
+            "platforms" => {
+                // Solid base floor + staggered metal/stone/wood shelves + crucible ledges
+                for x in 0..w {
+                    for y in (h - 8)..h {
+                        self.set_cell(x, y, Element::Stone);
+                    }
+                }
+                let shelves = [
+                    (w / 10, h * 3 / 4, w * 4 / 10, Element::Metal),
+                    (w * 6 / 10, h * 3 / 4, w * 9 / 10, Element::Metal),
+                    (w * 3 / 10, h / 2, w * 7 / 10, Element::Wood),
+                    (w / 8, h / 3, w * 3 / 8, Element::Stone),
+                    (w * 5 / 8, h / 3, w * 7 / 8, Element::Stone),
+                ];
+                for (x0, sy, x1, mat) in shelves {
+                    for x in x0..=x1 {
+                        for dy in 0..4 {
+                            self.set_cell(x, sy + dy, mat);
+                        }
+                    }
+                }
+                // Scatter some starter ore piles on top ledges
+                for x in (w / 8 + 6)..(w / 8 + 20) {
+                    for y in (h / 3 - 6)..(h / 3) {
+                        self.set_cell(x, y, Element::Copper);
+                    }
+                }
+                for x in (w * 5 / 8 + 6)..(w * 5 / 8 + 20) {
+                    for y in (h / 3 - 6)..(h / 3) {
+                        self.set_cell(x, y, Element::Tin);
+                    }
+                }
+            }
+            "caves" => {
+                // Cellular automata organic caves with ore veins, water & lava pockets!
+                let mut map = vec![false; (w * h) as usize];
+                for y in 0..h {
+                    for x in 0..w {
+                        let edge = x < 4 || y < 4 || x >= w - 4 || y >= h - 4;
+                        map[(y * w + x) as usize] = edge || self.rand_range(100) < 46;
+                    }
+                }
+                let mut next = map.clone();
+                for _ in 0..4 {
+                    for y in 1..h - 1 {
+                        for x in 1..w - 1 {
+                            let mut n = 0;
+                            for dy in -1..=1 {
+                                for dx in -1..=1 {
+                                    if map[((y + dy) * w + (x + dx)) as usize] {
+                                        n += 1;
+                                    }
+                                }
+                            }
+                            next[(y * w + x) as usize] = n >= 5;
+                        }
+                    }
+                    std::mem::swap(&mut map, &mut next);
+                }
+                for y in 0..h {
+                    for x in 0..w {
+                        if map[(y * w + x) as usize] {
+                            self.set_cell(x, y, Element::Stone);
+                        } else if y > h * 4 / 5 && self.rand_range(100) < 35 {
+                            self.set_cell(x, y, Element::Lava);
+                        } else if y > h / 2 && y < h * 3 / 4 && self.rand_range(100) < 12 {
+                            self.set_cell(x, y, Element::Water);
+                        }
+                    }
+                }
+                // Embed ore veins (Copper, Tin, Zinc, Gold, Coal)
+                let ores = [
+                    Element::Copper,
+                    Element::Tin,
+                    Element::Zinc,
+                    Element::Gold,
+                    Element::Coal,
+                ];
+                let vein_count = ((w * h) / 2800).max(12);
+                for _ in 0..vein_count {
+                    let ox = 6 + self.rand_range((w - 12).max(1) as usize) as i32;
+                    let oy = 6 + self.rand_range((h - 12).max(1) as usize) as i32;
+                    let r = 3 + self.rand_range(5) as i32;
+                    let ore = ores[self.rand_range(ores.len())];
+                    for dy in -r..=r {
+                        for dx in -r..=r {
+                            if dx * dx + dy * dy <= r * r {
+                                let nx = ox + dx;
+                                let ny = oy + dy;
+                                if self.in_bounds(nx, ny) && self.get(nx, ny) == Element::Stone {
+                                    self.set_cell(nx, ny, ore);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            "hills" | _ => {
+                // Rolling hills with grass, underground stone, lake & buried ore deposits!
+                let p1 = self.rand_f32() * std::f32::consts::TAU;
+                let p2 = self.rand_f32() * std::f32::consts::TAU;
+                let p3 = self.rand_f32() * std::f32::consts::TAU;
+                let water_level = (h as f32 * 0.68) as i32;
+                for x in 0..w {
+                    let t = x as f32 / w as f32 * std::f32::consts::TAU;
+                    let ridge = (t * 2.0 + p1).sin() * 0.12
+                        + (t * 5.0 + p2).sin() * 0.045
+                        + (t * 9.0 + p3).sin() * 0.018;
+                    let ground_y = (h as f32 * (0.64 + ridge)) as i32;
+                    for y in 0..h {
+                        if y >= ground_y {
+                            if y < ground_y + 4 {
+                                self.set_cell(x, y, if y > water_level { Element::Sand } else { Element::Plant });
+                            } else if y < ground_y + 11 {
+                                self.set_cell(x, y, Element::Sand);
+                            } else {
+                                self.set_cell(x, y, Element::Stone);
+                            }
+                        } else if y >= water_level {
+                            self.set_cell(x, y, Element::Water);
+                        }
+                    }
+                }
+                // Scatter buried ore deposits + coal pockets
+                let ores = [
+                    Element::Copper,
+                    Element::Tin,
+                    Element::Zinc,
+                    Element::Gold,
+                    Element::Coal,
+                    Element::Oil,
+                ];
+                let vein_count = ((w * h) / 3600).max(10);
+                for _ in 0..vein_count {
+                    let ox = 6 + self.rand_range((w - 12).max(1) as usize) as i32;
+                    let oy = (h * 3 / 4) + self.rand_range((h / 4 - 4).max(1) as usize) as i32;
+                    let r = 3 + self.rand_range(5) as i32;
+                    let ore = ores[self.rand_range(ores.len())];
+                    for dy in -r..=r {
+                        for dx in -r..=r {
+                            if dx * dx + dy * dy <= r * r {
+                                let nx = ox + dx;
+                                let ny = oy + dy;
+                                if self.in_bounds(nx, ny) && self.get(nx, ny) == Element::Stone {
+                                    self.set_cell(nx, ny, ore);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self.save_snapshot();
+    }
+
+    /// Compact binary RLE map format (`PBM1`) for persistent save/load on Android & PC.
+    pub fn serialize_map(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(16 + self.cells.len() / 4);
+        out.extend_from_slice(b"PBM1");
+        out.extend_from_slice(&(self.width as u16).to_le_bytes());
+        out.extend_from_slice(&(self.height as u16).to_le_bytes());
+        out.push(self.border_mode);
+        out.push(self.gravity_dir as u8);
+        out.extend_from_slice(&self.ambient_temp.to_le_bytes());
+        // RLE runs of (elem_u8, variant_u8, count_u16)
+        let mut i = 0;
+        let len = self.cells.len();
+        while i < len {
+            let e = self.cells[i].elem as u8;
+            let v = self.cells[i].variant;
+            let mut run = 1u16;
+            while i + (run as usize) < len
+                && run < u16::MAX
+                && self.cells[i + (run as usize)].elem as u8 == e
+                && self.cells[i + (run as usize)].variant == v
+            {
+                run += 1;
+            }
+            out.push(e);
+            out.push(v);
+            out.extend_from_slice(&run.to_le_bytes());
+            i += run as usize;
+        }
+        out
+    }
+
+    pub fn deserialize_map(&mut self, data: &[u8]) -> bool {
+        if data.len() < 14 || &data[0..4] != b"PBM1" {
+            return false;
+        }
+        let w = u16::from_le_bytes([data[4], data[5]]) as usize;
+        let h = u16::from_le_bytes([data[6], data[7]]) as usize;
+        if !(64..=640).contains(&w) || !(64..=360).contains(&h) {
+            return false;
+        }
+        let border = data[8].min(2);
+        let grav = (data[9] as i8).clamp(-1, 1);
+        let amb = f32::from_le_bytes([data[10], data[11], data[12], data[13]]).clamp(-180.0, 400.0);
+
+        let mut new_world = World::new(w, h);
+        new_world.set_border_mode(border);
+        new_world.set_gravity_dir(grav);
+        new_world.set_ambient_temp(amb);
+        new_world.temp.fill(amb);
+
+        let mut pos = 14;
+        let mut ci = 0;
+        let total = w * h;
+        while pos + 4 <= data.len() && ci < total {
+            let e = Element::from_u8(data[pos]);
+            let v = data[pos + 1];
+            let run = u16::from_le_bytes([data[pos + 2], data[pos + 3]]) as usize;
+            pos += 4;
+            for _ in 0..run {
+                if ci >= total {
+                    break;
+                }
+                let mut cell = Cell::new(e, v);
+                cell.variant = v;
+                new_world.cells[ci] = cell;
+                new_world.temp[ci] = if e == Element::Empty { amb } else { e.meta().default_temp };
+                ci += 1;
+            }
+        }
+        new_world.save_snapshot();
+        *self = new_world;
+        true
     }
 
     pub fn save_snapshot(&mut self) {
@@ -377,11 +746,16 @@ impl World {
                 }
                 let i = self.idx(x as usize, y as usize);
                 if elem == Element::Empty || replace || self.cells[i].elem == Element::Empty {
-                    let v = (self.next_rand() & 0xFF) as u8;
-                    let mut cell = Cell::new(elem, v);
-                    cell.clock = self.tick;
+                    let cell = self.make_cell(elem);
                     self.cells[i] = cell;
-                    self.temp[i] = elem.meta().default_temp;
+                    self.temp[i] = if elem == Element::Empty {
+                        self.ambient_temp
+                    } else {
+                        elem.meta().default_temp
+                    };
+                    self.logic_state[i] = 0;
+                    self.logic_prev[i] = 0;
+                    self.gate_out[i] = 0;
                 } else if elem == Element::Spark && self.cells[i].elem.conducts_electricity() {
                     self.cells[i].charge = 16;
                 } else if elem == Element::Spark && self.cells[i].elem.is_explosive() {
@@ -450,7 +824,19 @@ impl World {
                             self.set_cell(x, y, Element::Fire);
                         }
                     }
-                    Element::Metal | Element::Water => {
+                    Element::Metal
+                    | Element::Copper
+                    | Element::Tin
+                    | Element::Zinc
+                    | Element::Gold
+                    | Element::Bronze
+                    | Element::Brass
+                    | Element::Steel
+                    | Element::Electrum
+                    | Element::Wire
+                    | Element::Water
+                    | Element::SaltWater
+                    | Element::Mercury => {
                         self.cells[i].charge = 16;
                     }
                     Element::Gunpowder | Element::Nitro | Element::C4 | Element::Tnt => {
@@ -488,6 +874,9 @@ impl World {
                         if self.cells[i].life == 0 {
                             self.cells[i].life = 35;
                         }
+                    }
+                    Element::Switch => {
+                        // Toggling handled at tool level via toggle_switch_at so dragging doesn't strobe
                     }
                     _ => {}
                 }
@@ -728,9 +1117,9 @@ impl World {
         // Collect triggered explosions so nested blasts don't stomp iteration order
         let mut pending_blasts: Vec<(i32, i32, i32, f32, f32)> = Vec::new();
 
-        // Bottom-to-top scan gives crisp gravity settling; alternating X avoids lean bias
+        // Bottom-to-top scan for downward gravity, top-to-bottom for inverted gravity!
         for y_rev in 0..h {
-            let y = h - 1 - y_rev;
+            let y = if self.gravity_dir < 0 { y_rev } else { h - 1 - y_rev };
             let left_to_right = ((y as u32) ^ self.frame_counter) & 1 == 0;
             for x_step in 0..w {
                 let x = if left_to_right { x_step } else { w - 1 - x_step };
@@ -740,6 +1129,14 @@ impl World {
                     continue;
                 }
                 if cell.clock == cur_tick {
+                    continue;
+                }
+                // Drain moving particles at open edges when border_mode == 1
+                if self.border_mode == 1
+                    && (cell.elem.is_powder() || cell.elem.is_liquid() || cell.elem.is_gas())
+                    && (x == 0 || x == w - 1 || y == 0 || y == h - 1)
+                {
+                    self.set_cell(x as i32, y as i32, Element::Empty);
                     continue;
                 }
                 self.cells[i].clock = cur_tick;
@@ -760,6 +1157,11 @@ impl World {
         self.update_debris();
         self.update_flashes();
 
+        // Evaluate digital electronics & logic gates every 2nd tick (30 Hz crisp, ultra fast!)
+        if self.frame_counter & 1 == 0 {
+            self.step_logic();
+        }
+
         // Heat diffusion every frame for responsive thermal conduction (e.g. metal kettle!)
         self.diffuse_heat();
 
@@ -776,11 +1178,286 @@ impl World {
     }
 
     #[inline]
+    fn dir_vec(dir: u8) -> (i32, i32) {
+        match dir & 0b11 {
+            0 => (1, 0),  // Right
+            1 => (0, 1),  // Down
+            2 => (-1, 0), // Left
+            _ => (0, -1), // Up
+        }
+    }
+
+    /// Evaluates DC signal propagation through wires/metals and all logic gate clusters.
+    pub fn step_logic(&mut self) {
+        let w = self.width;
+        let h = self.height;
+        let len = w * h;
+        if self.logic_state.len() != len {
+            self.logic_state.resize(len, 0);
+            self.logic_prev.resize(len, 0);
+            self.gate_out.resize(len, 0);
+            self.logic_visit.resize(len, 0);
+        }
+
+        self.logic_prev.copy_from_slice(&self.logic_state);
+        self.logic_state.fill(0);
+
+        let battery_high = (self.frame_counter % 44) < 18;
+        let mut queue: Vec<(i32, i32)> = Vec::with_capacity(256);
+        let mut gate_cells: Vec<(i32, i32)> = Vec::new();
+
+        // 1. Seed signal sources: Switches (ON), Batteries (clock pulse), active gate outputs
+        for y in 0..h {
+            let row = y * w;
+            for x in 0..w {
+                let i = row + x;
+                let cell = self.cells[i];
+                let e = cell.elem;
+                if e == Element::Empty {
+                    continue;
+                }
+                if e == Element::Switch && (cell.variant & 1) == 1 {
+                    self.logic_state[i] = 1;
+                    queue.push((x as i32, y as i32));
+                } else if e == Element::Battery && battery_high {
+                    self.logic_state[i] = 1;
+                    queue.push((x as i32, y as i32));
+                } else if e.is_logic_node() {
+                    gate_cells.push((x as i32, y as i32));
+                    if self.gate_out[i] == 1 {
+                        let (ox, oy) = Self::dir_vec(cell.variant);
+                        let nx = x as i32 + ox;
+                        let ny = y as i32 + oy;
+                        if self.in_bounds(nx, ny) {
+                            let ni = self.idx(nx as usize, ny as usize);
+                            let ne = self.cells[ni].elem;
+                            if ne.is_logic_conductor() && self.logic_state[ni] == 0 {
+                                self.logic_state[ni] = 1;
+                                queue.push((nx, ny));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Flood-fill live DC signal across conductors (and forward through Diodes!)
+        let mut head = 0;
+        while head < queue.len() {
+            let (x, y) = queue[head];
+            head += 1;
+            let i = self.idx(x as usize, y as usize);
+            let e = self.cells[i].elem;
+            if e == Element::NodeDiode {
+                let (ox, oy) = Self::dir_vec(self.cells[i].variant);
+                let nx = x + ox;
+                let ny = y + oy;
+                if self.in_bounds(nx, ny) {
+                    let ni = self.idx(nx as usize, ny as usize);
+                    let ne = self.cells[ni].elem;
+                    if ne.is_logic_conductor() && self.logic_state[ni] == 0 {
+                        self.logic_state[ni] = 1;
+                        queue.push((nx, ny));
+                    }
+                }
+                continue;
+            }
+            for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                let nx = x + dx;
+                let ny = y + dy;
+                if !self.in_bounds(nx, ny) {
+                    continue;
+                }
+                let ni = self.idx(nx as usize, ny as usize);
+                let ne = self.cells[ni].elem;
+                if ne.is_logic_conductor() && self.logic_state[ni] == 0 {
+                    self.logic_state[ni] = 1;
+                    queue.push((nx, ny));
+                } else if ne == Element::NodeDiode && self.logic_state[ni] == 0 {
+                    // Enter diode only from non-output side!
+                    let (ox, oy) = Self::dir_vec(self.cells[ni].variant);
+                    if !(dx == -ox && dy == -oy) {
+                        self.logic_state[ni] = 1;
+                        queue.push((nx, ny));
+                    }
+                } else if self.logic_prev[i] == 0 {
+                    // Rising edge triggers explosives / fireworks / fuses / clouds!
+                    if ne.is_explosive() && self.cells[ni].life == 0 {
+                        self.cells[ni].life = 1;
+                    } else if ne == Element::Firework && self.cells[ni].life == 0 {
+                        self.cells[ni].life = 28 + (self.rand_range(20) as u8);
+                    } else if ne == Element::Fuse && self.cells[ni].life == 0 {
+                        self.cells[ni].life = 12;
+                    } else if ne == Element::Thermite && self.cells[ni].life == 0 {
+                        self.cells[ni].life = 160;
+                    } else if ne == Element::Cloud {
+                        self.cells[ni].charge = 16;
+                    }
+                }
+            }
+        }
+
+        // 3. Evaluate each connected logic gate cluster (AND, OR, NOT, XOR, Latch, Diode)
+        if gate_cells.is_empty() {
+            return;
+        }
+        self.logic_stamp = self.logic_stamp.wrapping_add(1).max(1);
+        let cluster_stamp = self.logic_stamp;
+        let mut cluster_buf: Vec<(i32, i32)> = Vec::new();
+        let mut input_coords: Vec<(i32, i32)> = Vec::new();
+
+        for (gx, gy) in gate_cells {
+            let gi = self.idx(gx as usize, gy as usize);
+            if self.logic_visit[gi] == cluster_stamp {
+                continue;
+            }
+            let gate_elem = self.cells[gi].elem;
+            if gate_elem == Element::NodeDiode {
+                self.gate_out[gi] = self.logic_state[gi];
+                self.logic_visit[gi] = cluster_stamp;
+                continue;
+            }
+
+            let gate_dir = self.cells[gi].variant & 0b11;
+            let (ox, oy) = Self::dir_vec(gate_dir);
+
+            // Flood-collect the gate cluster of identical gate type
+            cluster_buf.clear();
+            input_coords.clear();
+            let mut stack = vec![(gx, gy)];
+            self.logic_visit[gi] = cluster_stamp;
+            while let Some((cx, cy)) = stack.pop() {
+                cluster_buf.push((cx, cy));
+                for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                    let nx = cx + dx;
+                    let ny = cy + dy;
+                    if !self.in_bounds(nx, ny) {
+                        continue;
+                    }
+                    let ni = self.idx(nx as usize, ny as usize);
+                    let ne = self.cells[ni].elem;
+                    if ne == gate_elem {
+                        if self.logic_visit[ni] != cluster_stamp {
+                            self.logic_visit[ni] = cluster_stamp;
+                            stack.push((nx, ny));
+                        }
+                    } else if ne.is_logic_conductor() || ne == Element::Switch || ne == Element::Battery || ne.is_logic_node() {
+                        // Ignore output side so a gate never reads its own output wire!
+                        if !(dx == ox && dy == oy) {
+                            input_coords.push((nx, ny));
+                        }
+                    }
+                }
+            }
+
+            // Count distinct connected input port clusters touching this gate's input sides
+            self.logic_stamp = self.logic_stamp.wrapping_add(1).max(1);
+            let port_stamp = self.logic_stamp;
+            let mut total_ports = 0usize;
+            let mut active_ports = 0usize;
+            let mut prev_active_ports = 0usize;
+
+            for &(ix, iy) in &input_coords {
+                let ii = self.idx(ix as usize, iy as usize);
+                if self.logic_visit[ii] == port_stamp {
+                    continue;
+                }
+                total_ports += 1;
+                let mut port_on = false;
+                let mut port_prev = false;
+                let mut pstack = vec![(ix, iy)];
+                self.logic_visit[ii] = port_stamp;
+                while let Some((px, py)) = pstack.pop() {
+                    let pi = self.idx(px as usize, py as usize);
+                    if self.logic_state[pi] == 1 {
+                        port_on = true;
+                    }
+                    if self.logic_prev[pi] == 1 {
+                        port_prev = true;
+                    }
+                    // Group touching input pixels into one port (bounded tiny BFS on perimeter!)
+                    for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                        let nx = px + dx;
+                        let ny = py + dy;
+                        if !self.in_bounds(nx, ny) {
+                            continue;
+                        }
+                        if input_coords.contains(&(nx, ny)) {
+                            let ni = self.idx(nx as usize, ny as usize);
+                            if self.logic_visit[ni] != port_stamp {
+                                self.logic_visit[ni] = port_stamp;
+                                pstack.push((nx, ny));
+                            }
+                        }
+                    }
+                }
+                if port_on {
+                    active_ports += 1;
+                }
+                if port_prev {
+                    prev_active_ports += 1;
+                }
+            }
+
+            let out_val: u8 = match gate_elem {
+                Element::NodeAnd => {
+                    if total_ports >= 2 && active_ports == total_ports { 1 } else { 0 }
+                }
+                Element::NodeOr => {
+                    if active_ports >= 1 { 1 } else { 0 }
+                }
+                Element::NodeNot => {
+                    if active_ports == 0 { 1 } else { 0 }
+                }
+                Element::NodeXor => {
+                    if active_ports % 2 == 1 { 1 } else { 0 }
+                }
+                Element::NodeLatch => {
+                    // T-Flip-Flop: toggles stored bit (variant & 4) on rising edge!
+                    let first_i = self.idx(cluster_buf[0].0 as usize, cluster_buf[0].1 as usize);
+                    let mut latched = (self.cells[first_i].variant & 4) != 0;
+                    if active_ports > 0 && prev_active_ports == 0 {
+                        latched = !latched;
+                    }
+                    let bit = if latched { 4u8 } else { 0u8 };
+                    for &(cx, cy) in &cluster_buf {
+                        let ci = self.idx(cx as usize, cy as usize);
+                        self.cells[ci].variant = (self.cells[ci].variant & !4) | bit;
+                    }
+                    if latched { 1 } else { 0 }
+                }
+                _ => 0,
+            };
+
+            for &(cx, cy) in &cluster_buf {
+                let ci = self.idx(cx as usize, cy as usize);
+                self.gate_out[ci] = out_val;
+            }
+        }
+    }
+
+    #[inline]
     fn swap(&mut self, x1: i32, y1: i32, x2: i32, y2: i32) {
-        let i1 = self.idx(x1 as usize, y1 as usize);
-        let i2 = self.idx(x2 as usize, y2 as usize);
+        let (ax, ay) = if self.border_mode == 2 {
+            (x1.rem_euclid(self.width as i32), y1.rem_euclid(self.height as i32))
+        } else {
+            (x1, y1)
+        };
+        let (bx, by) = if self.border_mode == 2 {
+            (x2.rem_euclid(self.width as i32), y2.rem_euclid(self.height as i32))
+        } else {
+            (x2, y2)
+        };
+        if !self.in_bounds(ax, ay) || !self.in_bounds(bx, by) {
+            return;
+        }
+        let i1 = self.idx(ax as usize, ay as usize);
+        let i2 = self.idx(bx as usize, by as usize);
         self.cells.swap(i1, i2);
         self.temp.swap(i1, i2);
+        self.logic_state.swap(i1, i2);
+        self.logic_prev.swap(i1, i2);
+        self.gate_out.swap(i1, i2);
         self.cells[i1].clock = self.tick;
         self.cells[i2].clock = self.tick;
     }
@@ -845,6 +1522,61 @@ impl World {
         }
 
         // 2. Special elements & chemistry
+        if elem == Element::Switch || elem == Element::Wire || elem == Element::Lamp || elem.is_logic_node() {
+            return;
+        }
+        if let Some((molten_e, melt_t)) = elem.molten_form() {
+            if t >= melt_t && self.rand_range(100) < 18 {
+                let cur_t = t.max(melt_t + 80.0);
+                self.set_cell(x, y, molten_e);
+                self.temp[i] = cur_t;
+                return;
+            }
+            if elem == Element::Metal && self.has_neighbor(x, y, Element::Water) && self.rand_range(9000) == 0 {
+                self.set_cell(x, y, Element::Rust);
+                return;
+            }
+            return;
+        }
+        if let Some((solid_e, freeze_t)) = elem.solid_form() {
+            // 1. Alloy smelting with adjacent molten metals or coal (for Steel)!
+            for (dx, dy) in [(0, 1), (1, 0), (-1, 0), (0, -1)] {
+                let nx = x + dx;
+                let ny = y + dy;
+                if !self.in_bounds(nx, ny) {
+                    continue;
+                }
+                let ni = self.idx(nx as usize, ny as usize);
+                let ne = self.cells[ni].elem;
+                if let Some(alloy_molten) = elem.alloy_with(ne) {
+                    let alloy_t = t.max(self.temp[ni]).max(alloy_molten.meta().default_temp);
+                    self.set_cell(x, y, alloy_molten);
+                    self.temp[i] = alloy_t;
+                    self.set_cell(nx, ny, alloy_molten);
+                    self.temp[ni] = alloy_t;
+                    // Brief bright smelting spark puff above the crucible!
+                    if self.in_bounds(x, y - 1) && self.get(x, y - 1) == Element::Empty && self.rand_range(100) < 35 {
+                        self.set_cell(x, y - 1, Element::Spark);
+                    }
+                    return;
+                }
+                // Quench molten metal directly into solid ingot on Water / Ln2 contact!
+                if matches!(ne, Element::Water | Element::SaltWater | Element::Ln2) {
+                    self.set_cell(x, y, solid_e);
+                    self.temp[i] = 160.0;
+                    self.set_cell(nx, ny, Element::Steam);
+                    self.temp[ni] = 130.0;
+                    return;
+                }
+            }
+            // 2. Solidify naturally when cooled below freezing temperature!
+            if t < freeze_t {
+                self.set_cell(x, y, solid_e);
+                self.temp[i] = t.max(self.ambient_temp);
+                return;
+            }
+            // Fall through so molten metals flow smoothly as viscous liquids!
+        } else {
         match elem {
             Element::Void => {
                 for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
@@ -1262,8 +1994,10 @@ impl World {
                         let ne = self.cells[ni].elem;
                         self.temp[ni] = self.temp[ni].max(1650.0);
                         match ne {
-                            Element::Metal if self.rand_range(100) < 18 => {
-                                self.set_cell(nx, ny, Element::MoltenMetal);
+                            _ if ne.molten_form().is_some() && self.rand_range(100) < 18 => {
+                                if let Some((me, _)) = ne.molten_form() {
+                                    self.set_cell(nx, ny, me);
+                                }
                             }
                             Element::Stone if self.rand_range(100) < 10 => {
                                 self.set_cell(nx, ny, Element::Lava);
@@ -1393,15 +2127,6 @@ impl World {
                 }
             }
             Element::Metal => {
-                if t > 1350.0 && self.rand_range(100) < 12 {
-                    self.set_cell(x, y, Element::MoltenMetal);
-                    return;
-                }
-                // Slowly rust if touching water
-                if self.has_neighbor(x, y, Element::Water) && self.rand_range(9000) == 0 {
-                    self.set_cell(x, y, Element::Rust);
-                    return;
-                }
                 return;
             }
             Element::Sand => {
@@ -1491,16 +2216,7 @@ impl World {
                     return;
                 }
             }
-            Element::MoltenMetal => {
-                self.temp[i] = 1480.0;
-                if cell.life <= 1 || t < 550.0 {
-                    self.set_cell(x, y, Element::Metal);
-                    return;
-                }
-                if self.rand_range(100) < 40 {
-                    self.cells[i].life = cell.life - 1;
-                }
-            }
+            Element::MoltenMetal => {}
             Element::Acid => {
                 for (dx, dy) in [(0, 1), (1, 0), (-1, 0), (0, -1)] {
                     let nx = x + dx;
@@ -1679,67 +2395,72 @@ impl World {
             }
             _ => {}
         }
+        }
 
         // 3. Movement physics (Powders & Liquids)
-        if !self.gravity_enabled {
+        if self.gravity_dir == 0 {
             return;
         }
 
+        let gy = self.gravity_dir as i32;
         let kind = elem.kind();
         let my_density = elem.density();
 
         match kind {
             ElementKind::Powder => {
-                let below = self.get(x, y + 1);
+                let below = self.get(x, y + gy);
                 if self.can_displace(below, my_density) {
-                    self.swap(x, y, x, y + 1);
+                    self.swap(x, y, x, y + gy);
                     return;
                 }
                 let d1 = if self.rand_range(2) == 0 { -1 } else { 1 };
                 let d2 = -d1;
-                let b1 = self.get(x + d1, y + 1);
-                if self.in_bounds(x + d1, y + 1) && self.can_displace(b1, my_density) {
-                    self.swap(x, y, x + d1, y + 1);
+                let b1 = self.get(x + d1, y + gy);
+                if (self.border_mode == 2 || self.in_bounds(x + d1, y + gy)) && self.can_displace(b1, my_density) {
+                    self.swap(x, y, x + d1, y + gy);
                 } else {
-                    let b2 = self.get(x + d2, y + 1);
-                    if self.in_bounds(x + d2, y + 1) && self.can_displace(b2, my_density) {
-                        self.swap(x, y, x + d2, y + 1);
+                    let b2 = self.get(x + d2, y + gy);
+                    if (self.border_mode == 2 || self.in_bounds(x + d2, y + gy)) && self.can_displace(b2, my_density) {
+                        self.swap(x, y, x + d2, y + gy);
                     }
                 }
             }
             ElementKind::Liquid => {
-                // Lava, MoltenMetal & Napalm flow slower/more viscously
-                if matches!(elem, Element::Lava | Element::MoltenMetal | Element::Napalm) && self.rand_range(100) < 42 {
+                // Lava, molten metals & Napalm flow slower/more viscously
+                if (elem == Element::Lava || elem.is_molten_metal() || elem == Element::Napalm) && self.rand_range(100) < 42 {
                     return;
                 }
-                let below = self.get(x, y + 1);
+                let below = self.get(x, y + gy);
                 if self.can_displace(below, my_density) {
-                    self.swap(x, y, x, y + 1);
+                    self.swap(x, y, x, y + gy);
                     return;
                 }
                 let d1 = if self.rand_range(2) == 0 { -1 } else { 1 };
                 let d2 = -d1;
-                let b1 = self.get(x + d1, y + 1);
-                if self.in_bounds(x + d1, y + 1) && self.can_displace(b1, my_density) {
-                    self.swap(x, y, x + d1, y + 1);
+                let b1 = self.get(x + d1, y + gy);
+                if (self.border_mode == 2 || self.in_bounds(x + d1, y + gy)) && self.can_displace(b1, my_density) {
+                    self.swap(x, y, x + d1, y + gy);
                     return;
                 }
-                let b2 = self.get(x + d2, y + 1);
-                if self.in_bounds(x + d2, y + 1) && self.can_displace(b2, my_density) {
-                    self.swap(x, y, x + d2, y + 1);
+                let b2 = self.get(x + d2, y + gy);
+                if (self.border_mode == 2 || self.in_bounds(x + d2, y + gy)) && self.can_displace(b2, my_density) {
+                    self.swap(x, y, x + d2, y + gy);
                     return;
                 }
                 // Horizontal dispersion
-                let spread = match elem {
-                    Element::Napalm => 1,
-                    Element::Lava | Element::MoltenMetal => 2,
-                    Element::Oil | Element::Mercury => 3,
-                    _ => 5,
+                let spread = if elem == Element::Napalm {
+                    1
+                } else if elem == Element::Lava || elem.is_molten_metal() {
+                    2
+                } else if matches!(elem, Element::Oil | Element::Mercury) {
+                    3
+                } else {
+                    5
                 };
                 for dir in [d1, d2] {
                     for dist in 1..=spread {
                         let nx = x + dir * dist;
-                        if !self.in_bounds(nx, y) {
+                        if self.border_mode != 2 && !self.in_bounds(nx, y) {
                             break;
                         }
                         let ne = self.get(nx, y);
@@ -1864,8 +2585,12 @@ impl World {
                 let i = row + x;
                 let elem = self.cells[i].elem;
                 let conduct = match elem {
-                    Element::Metal | Element::Mercury => 0.68,
-                    Element::MoltenMetal => 0.62,
+                    Element::Electrum => 0.86,
+                    Element::Copper => 0.82,
+                    Element::Gold => 0.78,
+                    Element::Metal | Element::Brass | Element::Bronze | Element::Mercury => 0.68,
+                    Element::Steel | Element::Tin | Element::Zinc => 0.60,
+                    _ if elem.is_molten_metal() => 0.64,
                     Element::Water | Element::SaltWater => 0.38,
                     Element::Lava => 0.32,
                     Element::Glass => 0.24,
@@ -1886,14 +2611,15 @@ impl World {
                 let mut next = cur + (avg - cur) * conduct;
                 // Realistic low ambient cooling inside solids/liquids so metal kettles hold heat!
                 let relax = match elem {
-                    Element::Lava | Element::MoltenMetal | Element::Ln2 => 0.0,
+                    Element::Lava | Element::Ln2 => 0.0,
                     Element::Ice => 0.0004,
                     Element::Empty => 0.010,
                     Element::Smoke | Element::Steam => 0.004,
+                    _ if elem.is_molten_metal() => 0.0028,
                     _ => 0.0012,
                 };
                 if relax > 0.0 {
-                    next += (AMBIENT_TEMP - next) * relax;
+                    next += (self.ambient_temp - next) * relax;
                 }
                 self.temp[i] = next.clamp(-200.0, 2400.0);
             }
@@ -1986,11 +2712,80 @@ impl World {
                     g = 62 + pulse * 3;
                     b = 14 + pulse / 2;
                 }
-                Element::MoltenMetal => {
+                Element::MoltenMetal
+                | Element::MoltenCopper
+                | Element::MoltenTin
+                | Element::MoltenZinc
+                | Element::MoltenGold
+                | Element::MoltenBronze
+                | Element::MoltenBrass
+                | Element::MoltenSteel
+                | Element::MoltenElectrum => {
                     let pulse = (((i as u32).wrapping_add(fc * 2)) & 15) as i32;
-                    r = 255;
-                    g = 155 + pulse * 5;
-                    b = 45 + pulse * 4;
+                    r += pulse * 2;
+                    g += pulse * 3;
+                    b += pulse;
+                }
+                Element::Copper | Element::Gold | Element::Brass | Element::Bronze | Element::Electrum => {
+                    // Subtle metallic specular sheen!
+                    let sheen = (((i as u32).wrapping_add(i as u32 / w as u32)) & 15) as i32;
+                    if sheen == 0 {
+                        r += 24;
+                        g += 22;
+                        b += 18;
+                    }
+                }
+                Element::Switch => {
+                    let is_on = (cell.variant & 1) == 1;
+                    if is_on {
+                        r = 46;
+                        g = 236;
+                        b = 118;
+                    } else {
+                        r = 172;
+                        g = 48;
+                        b = 58;
+                    }
+                }
+                Element::Lamp => {
+                    if self.logic_state[i] == 1 || cell.charge > 6 {
+                        r = 255;
+                        g = 242;
+                        b = 138;
+                    }
+                }
+                Element::NodeAnd
+                | Element::NodeOr
+                | Element::NodeNot
+                | Element::NodeXor
+                | Element::NodeDiode
+                | Element::NodeLatch => {
+                    let active = if elem == Element::NodeDiode {
+                        self.logic_state[i] == 1
+                    } else {
+                        self.gate_out[i] == 1
+                    };
+                    if active {
+                        r += 68;
+                        g += 72;
+                        b += 58;
+                    }
+                    // Highlight output edge pixel along gate's direction so arrow direction is unmistakable!
+                    let (ox, oy) = Self::dir_vec(cell.variant);
+                    let x = (i % w) as i32;
+                    let y = (i / w) as i32;
+                    if self.in_bounds(x + ox, y + oy) && self.cells[self.idx((x + ox) as usize, (y + oy) as usize)].elem != elem {
+                        r = if active { 255 } else { 230 };
+                        g = if active { 252 } else { 220 };
+                        b = if active { 170 } else { 110 };
+                    }
+                }
+                Element::Wire => {
+                    if self.logic_state[i] == 1 {
+                        r = 78;
+                        g = 240;
+                        b = 255;
+                    }
                 }
                 Element::Acid => {
                     let shimmer = (((i as u32).wrapping_add(fc * 5)) & 15) as i32;
@@ -2101,12 +2896,22 @@ impl World {
                 _ => {}
             }
 
-            // Thermal incandescence on hot metal/stone/sand/glass (visible warm glow starting ~220°C)
-            if t > 220.0 && matches!(elem, Element::Metal | Element::Stone | Element::Sand | Element::Glass) {
+            // Thermal incandescence on hot metals/stone/sand/glass (visible warm glow starting ~220°C)
+            if t > 220.0
+                && (elem.molten_form().is_some()
+                    || matches!(elem, Element::Stone | Element::Sand | Element::Glass))
+            {
                 let heat = ((t - 220.0) / 1150.0).clamp(0.0, 1.0);
                 r += (heat * 190.0) as i32;
                 g += (heat * heat * 105.0) as i32;
                 b -= (heat * 65.0) as i32;
+            }
+
+            // DC Logic Signal highlight on metal/liquid conductors!
+            if self.logic_state[i] == 1 && elem != Element::Wire && elem != Element::Switch && elem != Element::Lamp && elem.is_logic_conductor() {
+                r = (r + 30).min(255);
+                g = (g + 95).min(255);
+                b = (b + 125).min(255);
             }
 
             // Electrical highlight on charged conductors!
@@ -2135,7 +2940,11 @@ impl World {
                     let elem = self.cells[i].elem;
                     let (gr, gg, gb): (u8, u8, u8) = match elem {
                         Element::Fire => (24, 11, 2),
-                        Element::Lava | Element::MoltenMetal => (28, 10, 2),
+                        Element::Lava => (28, 10, 2),
+                        _ if elem.is_molten_metal() => (24, 14, 3),
+                        Element::Lamp if self.logic_state[i] == 1 || self.cells[i].charge > 6 => (38, 34, 14),
+                        Element::Switch if (self.cells[i].variant & 1) == 1 => (4, 20, 8),
+                        Element::Wire if self.logic_state[i] == 1 => (4, 18, 22),
                         Element::Spark => (26, 24, 12),
                         Element::Acid => (4, 16, 4),
                         Element::Ln2 => (2, 12, 20),
@@ -2475,8 +3284,161 @@ mod tests {
     }
 
     #[test]
+    fn alloy_smelting_and_solidification() {
+        let mut w = World::new(64, 48);
+        // Bronze: MoltenCopper + MoltenTin -> MoltenBronze
+        w.set_cell(20, 20, Element::Stone);
+        w.set_cell(21, 20, Element::Stone);
+        w.set_cell(20, 19, Element::MoltenCopper);
+        w.set_cell(21, 19, Element::MoltenTin);
+        for _ in 0..8 {
+            w.step();
+        }
+        assert!(
+            w.cells.iter().any(|c| matches!(c.elem, Element::MoltenBronze | Element::Bronze)),
+            "MoltenCopper + MoltenTin should smelt into Bronze"
+        );
+
+        // Brass: MoltenCopper + MoltenZinc -> MoltenBrass
+        w.clear();
+        w.set_cell(20, 20, Element::Stone);
+        w.set_cell(21, 20, Element::Stone);
+        w.set_cell(20, 19, Element::MoltenCopper);
+        w.set_cell(21, 19, Element::MoltenZinc);
+        for _ in 0..8 {
+            w.step();
+        }
+        assert!(
+            w.cells.iter().any(|c| matches!(c.elem, Element::MoltenBrass | Element::Brass)),
+            "MoltenCopper + MoltenZinc should smelt into Brass"
+        );
+
+        // Steel: MoltenMetal + Coal -> MoltenSteel
+        w.clear();
+        w.set_cell(20, 20, Element::Stone);
+        w.set_cell(21, 20, Element::Stone);
+        w.set_cell(20, 19, Element::MoltenMetal);
+        w.set_cell(21, 19, Element::Coal);
+        for _ in 0..8 {
+            w.step();
+        }
+        assert!(
+            w.cells.iter().any(|c| matches!(c.elem, Element::MoltenSteel | Element::Steel)),
+            "MoltenMetal + Coal should smelt into Steel"
+        );
+
+        // Electrum: MoltenGold + MoltenCopper -> MoltenElectrum
+        w.clear();
+        w.set_cell(20, 20, Element::Stone);
+        w.set_cell(21, 20, Element::Stone);
+        w.set_cell(20, 19, Element::MoltenGold);
+        w.set_cell(21, 19, Element::MoltenCopper);
+        for _ in 0..8 {
+            w.step();
+        }
+        assert!(
+            w.cells.iter().any(|c| matches!(c.elem, Element::MoltenElectrum | Element::Electrum)),
+            "MoltenGold + MoltenCopper should smelt into Electrum"
+        );
+    }
+
+    #[test]
+    fn logic_gates_and_or_not_xor_latch() {
+        let mut w = World::new(80, 40);
+        // Switch A + Switch B -> AND (dir Right) -> Wire -> Lamp
+        for x in 10..=12 { w.set_cell(x, 10, Element::Switch); }
+        for x in 10..=12 { w.set_cell(x, 16, Element::Switch); }
+        for x in 13..=19 { w.set_cell(x, 10, Element::Wire); }
+        for x in 13..=19 { w.set_cell(x, 16, Element::Wire); }
+        for y in 10..=16 { w.set_cell_with_dir(20, y, Element::NodeAnd, 0); }
+        for x in 21..=26 { w.set_cell(x, 13, Element::Wire); }
+        w.set_cell(27, 13, Element::Lamp);
+
+        assert!(w.toggle_switch_at(11, 10)); // A=1, B=0
+        for _ in 0..10 { w.step(); }
+        assert_eq!(w.logic_state[w.idx(27, 13)], 0, "AND should be 0 when only one input is ON");
+
+        assert!(w.toggle_switch_at(11, 16)); // A=1, B=1
+        for _ in 0..10 { w.step(); }
+        assert_eq!(w.logic_state[w.idx(27, 13)], 1, "AND should be 1 when both inputs are ON");
+
+        // NOT gate inversion
+        w.clear();
+        w.set_cell(10, 10, Element::Switch);
+        for x in 11..=15 { w.set_cell(x, 10, Element::Wire); }
+        w.set_cell_with_dir(16, 10, Element::NodeNot, 0);
+        for x in 17..=22 { w.set_cell(x, 10, Element::Wire); }
+        w.set_cell(23, 10, Element::Lamp);
+        for _ in 0..8 { w.step(); }
+        assert_eq!(w.logic_state[w.idx(23, 10)], 1, "NOT should output 1 when input is OFF");
+        w.toggle_switch_at(10, 10);
+        for _ in 0..8 { w.step(); }
+        assert_eq!(w.logic_state[w.idx(23, 10)], 0, "NOT should output 0 when input is ON");
+
+        // XOR gate
+        w.clear();
+        for x in 10..=12 { w.set_cell(x, 10, Element::Switch); }
+        for x in 10..=12 { w.set_cell(x, 16, Element::Switch); }
+        for x in 13..=19 { w.set_cell(x, 10, Element::Wire); }
+        for x in 13..=19 { w.set_cell(x, 16, Element::Wire); }
+        for y in 10..=16 { w.set_cell_with_dir(20, y, Element::NodeXor, 0); }
+        for x in 21..=26 { w.set_cell(x, 13, Element::Wire); }
+        w.set_cell(27, 13, Element::Lamp);
+        w.toggle_switch_at(11, 10);
+        for _ in 0..10 { w.step(); }
+        assert_eq!(w.logic_state[w.idx(27, 13)], 1, "XOR(1,0) must be 1");
+        w.toggle_switch_at(11, 16);
+        for _ in 0..10 { w.step(); }
+        assert_eq!(w.logic_state[w.idx(27, 13)], 0, "XOR(1,1) must be 0");
+
+        // T-Latch toggle on rising edge
+        w.clear();
+        w.set_cell(10, 10, Element::Switch);
+        for x in 11..=14 { w.set_cell(x, 10, Element::Wire); }
+        w.set_cell_with_dir(15, 10, Element::NodeLatch, 0);
+        for x in 16..=20 { w.set_cell(x, 10, Element::Wire); }
+        w.set_cell(21, 10, Element::Lamp);
+        w.toggle_switch_at(10, 10); // rising edge #1 -> ON
+        for _ in 0..8 { w.step(); }
+        assert_eq!(w.logic_state[w.idx(21, 10)], 1, "Latch should turn ON on first pulse");
+        w.toggle_switch_at(10, 10); // release -> stays ON
+        for _ in 0..8 { w.step(); }
+        assert_eq!(w.logic_state[w.idx(21, 10)], 1, "Latch must hold state after pulse drops");
+        w.toggle_switch_at(10, 10); // rising edge #2 -> OFF
+        for _ in 0..8 { w.step(); }
+        assert_eq!(w.logic_state[w.idx(21, 10)], 0, "Latch should toggle OFF on second pulse");
+    }
+
+    #[test]
+    fn custom_map_serialization_and_modes() {
+        let mut w = World::new(120, 80);
+        w.set_border_mode(2);
+        w.set_gravity_dir(-1);
+        w.set_ambient_temp(-35.0);
+        w.generate_map("caves", 12345);
+        let data = w.serialize_map();
+        let mut w2 = World::new(64, 64);
+        assert!(w2.deserialize_map(&data));
+        assert_eq!(w2.width, 120);
+        assert_eq!(w2.height, 80);
+        assert_eq!(w2.border_mode, 2);
+        assert_eq!(w2.gravity_dir, -1);
+        assert!((w2.ambient_temp - (-35.0)).abs() < 0.01);
+        // Verify inverted gravity pushes sand upward!
+        w2.clear();
+        w2.set_cell(60, 40, Element::Sand);
+        for _ in 0..10 {
+            w2.step();
+        }
+        assert!(
+            (0..38).any(|y| w2.get(60, y) == Element::Sand),
+            "Sand should fall upward when gravity_dir == -1"
+        );
+    }
+
+    #[test]
     fn all_presets_load_and_step_safely() {
-        for name in ["bunker", "lab", "volcano", "circuit", "kettle", "fireworks", "weather", "cryo"] {
+        for name in ["bunker", "lab", "volcano", "circuit", "kettle", "fireworks", "weather", "cryo", "foundry", "logic"] {
             let mut w = World::new(320, 180);
             presets::load_preset(&mut w, name);
             for _ in 0..60 {

@@ -327,6 +327,131 @@ pub fn load_preset(w: &mut World, name: &str) {
             fill_rect(w, kx0 + 36, ky0, kx0 + 56, ky0 + 5, Element::Empty);
             fill_rect(w, kx0 + 5, ky1 - 22, kx1 - 5, ky1 - 5, Element::SaltWater);
         }
+        "foundry" => {
+            // Stone foundry floor
+            fill_rect(w, 0, gh - 12, gw - 1, gh - 1, Element::Stone);
+
+            // 4 stone crucibles demonstrating real metal alloying!
+            let titles_x = [26, 98, 170, 242];
+            for (idx, &cx) in titles_x.iter().enumerate() {
+                let x0 = cx;
+                let x1 = cx + 52;
+                let y0 = gh - 74;
+                let y1 = gh - 26;
+                // Lava / coal furnace underneath
+                fill_rect(w, x0 + 4, gh - 22, x1 - 4, gh - 13, Element::Lava);
+                // Thick stone crucible
+                fill_rect(w, x0, y0, x1, y1, Element::Stone);
+                fill_rect(w, x0 + 5, y0, x1 - 5, y1 - 5, Element::Empty);
+
+                match idx {
+                    0 => {
+                        // Copper + Tin -> Bronze!
+                        fill_rect(w, x0 + 7, y1 - 24, x0 + 24, y1 - 7, Element::MoltenCopper);
+                        fill_rect(w, x0 + 26, y1 - 24, x1 - 7, y1 - 7, Element::MoltenTin);
+                    }
+                    1 => {
+                        // Copper + Zinc -> Brass!
+                        fill_rect(w, x0 + 7, y1 - 24, x0 + 24, y1 - 7, Element::MoltenCopper);
+                        fill_rect(w, x0 + 26, y1 - 24, x1 - 7, y1 - 7, Element::MoltenZinc);
+                    }
+                    2 => {
+                        // Molten Metal + Coal -> Steel!
+                        fill_rect(w, x0 + 7, y1 - 24, x0 + 28, y1 - 7, Element::MoltenMetal);
+                        fill_rect(w, x0 + 30, y1 - 20, x1 - 7, y1 - 7, Element::Coal);
+                    }
+                    _ => {
+                        // Gold + Copper -> Electrum!
+                        fill_rect(w, x0 + 7, y1 - 24, x0 + 24, y1 - 7, Element::MoltenGold);
+                        fill_rect(w, x0 + 26, y1 - 24, x1 - 7, y1 - 7, Element::MoltenCopper);
+                    }
+                }
+            }
+            // Water quenching tank suspended on far upper-right edge? Keep upper ingots as visual showcase!
+            fill_rect(w, 34, gh - 96, 70, gh - 84, Element::Copper);
+            fill_rect(w, 106, gh - 96, 142, gh - 84, Element::Tin);
+            fill_rect(w, 178, gh - 96, 214, gh - 84, Element::Zinc);
+            fill_rect(w, 250, gh - 96, 286, gh - 84, Element::Gold);
+        }
+        "logic" => {
+            // Clean dark stone lab frame
+            fill_rect(w, 0, gh - 10, gw - 1, gh - 1, Element::Stone);
+
+            // Row 1: Two Switches -> AND (И) -> Wire -> Lamp!
+            fill_rect(w, 24, 24, 34, 32, Element::Switch);
+            fill_rect(w, 24, 42, 34, 50, Element::Switch);
+            w.draw_line(35, 28, 76, 28, 1, 1, Element::Wire, true);
+            w.draw_line(35, 46, 76, 46, 1, 1, Element::Wire, true);
+            for y in 26..=48 {
+                for x in 77..=90 {
+                    w.set_cell_with_dir(x, y, Element::NodeAnd, 0);
+                }
+            }
+            w.draw_line(91, 37, 128, 37, 1, 1, Element::Wire, true);
+            fill_rect(w, 129, 31, 143, 43, Element::Lamp);
+            // Branch into NOT (НЕ) -> Lamp!
+            for y in 31..=43 {
+                for x in 154..=168 {
+                    w.set_cell_with_dir(x, y, Element::NodeNot, 0);
+                }
+            }
+            w.draw_line(144, 37, 153, 37, 1, 1, Element::Wire, true);
+            w.draw_line(169, 37, 200, 37, 1, 1, Element::Wire, true);
+            fill_rect(w, 201, 31, 215, 43, Element::Lamp);
+
+            // Row 2: Two Switches -> XOR -> Lamp & OR (ИЛИ) -> Lamp!
+            fill_rect(w, 24, 74, 34, 82, Element::Switch);
+            fill_rect(w, 24, 92, 34, 100, Element::Switch);
+            w.draw_line(35, 78, 76, 78, 1, 1, Element::Wire, true);
+            w.draw_line(35, 96, 76, 96, 1, 1, Element::Wire, true);
+            for y in 76..=98 {
+                for x in 77..=90 {
+                    w.set_cell_with_dir(x, y, Element::NodeXor, 0);
+                }
+            }
+            w.draw_line(91, 87, 128, 87, 1, 1, Element::Wire, true);
+            fill_rect(w, 129, 81, 143, 93, Element::Lamp);
+
+            // Lower OR branch
+            w.draw_line(180, 78, 214, 78, 1, 1, Element::Wire, true);
+            w.draw_line(180, 96, 214, 96, 1, 1, Element::Wire, true);
+            fill_rect(w, 168, 74, 179, 82, Element::Switch);
+            fill_rect(w, 168, 92, 179, 100, Element::Switch);
+            for y in 76..=98 {
+                for x in 215..=228 {
+                    w.set_cell_with_dir(x, y, Element::NodeOr, 0);
+                }
+            }
+            w.draw_line(229, 87, 260, 87, 1, 1, Element::Wire, true);
+            fill_rect(w, 261, 81, 275, 93, Element::Lamp);
+
+            // Row 3: Battery Clock -> Diode -> T-Latch (Триггер) -> Lamp!
+            fill_rect(w, 24, 128, 36, 140, Element::Battery);
+            w.draw_line(37, 134, 68, 134, 1, 1, Element::Wire, true);
+            for y in 128..=140 {
+                for x in 69..=80 {
+                    w.set_cell_with_dir(x, y, Element::NodeDiode, 0);
+                }
+            }
+            w.draw_line(81, 134, 114, 134, 1, 1, Element::Wire, true);
+            for y in 128..=140 {
+                for x in 115..=128 {
+                    w.set_cell_with_dir(x, y, Element::NodeLatch, 0);
+                }
+            }
+            w.draw_line(129, 134, 168, 134, 1, 1, Element::Wire, true);
+            fill_rect(w, 169, 128, 183, 140, Element::Lamp);
+
+            // Bonus Switch -> Wire -> Firework launcher on bottom-right!
+            fill_rect(w, 224, 128, 236, 140, Element::Switch);
+            w.draw_line(237, 134, 278, 134, 1, 1, Element::Wire, true);
+            fill_rect(w, 279, 128, 290, 140, Element::Firework);
+
+            // Turn one switch on so the board immediately looks alive!
+            w.toggle_switch_at(29, 28);
+            w.toggle_switch_at(29, 78);
+            w.toggle_switch_at(173, 78);
+        }
         _ => {}
     }
 
